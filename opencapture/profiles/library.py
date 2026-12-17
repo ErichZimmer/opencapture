@@ -1,8 +1,8 @@
 import re
 
 from ..adapters.registry import AdapterRegistry
+from ..projects._records import decode_record
 from ..projects.folders import app_data_root
-from ..projects.store import decode_record
 from ..user_state import UserState
 from ..validation import ProjectError, object_fields
 from .definitions import (
@@ -11,6 +11,16 @@ from .definitions import (
     parse_profile_record,
 )
 from .records import CameraProfile, SynchronizerProfile
+
+
+__all__ = [
+    'ProfileLibrary',
+]
+
+_CATEGORY_KINDS = {
+    category: kind for kind, category in PROFILE_CATEGORIES.items()
+}
+_PROFILE_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}')
 
 
 def _library_record(library):
@@ -23,7 +33,9 @@ def _library_record(library):
 
 class ProfileLibrary:
     def __init__(self, folder=None, *, state=None, adapters=None):
-        self.state = state if state is not None else UserState(folder, profiles_only=True)
+        if state is None:
+            state = UserState(folder, profiles_only=True)
+        self.state = state
         self.lock = self.state.lock
         self.adapters = adapters
 
@@ -43,8 +55,11 @@ class ProfileLibrary:
                     or record.get('type') != kind
                     or record.get('id') != identifier
                 ):
-                    message = f'Profile {path.name} does not match its manifest entry.'
-                    raise ProjectError(message, 409)
+                    msg = (
+                        f'Profile {path.name} does not match '
+                        'its manifest entry.'
+                    )
+                    raise ProjectError(msg, 409)
 
                 record.pop('type')
                 records.append(parse_profile_record(category, record))
@@ -53,23 +68,33 @@ class ProfileLibrary:
 
         return library
 
-    def read(self):
+    def _adapter_ids(self, manifest):
+        same_state = (
+            self.adapters is None
+            or self.adapters.state.root == self.state.root
+        )
+        if self.state.profile_prefix and same_state:
+            return manifest['adapters']
+
+        registry = self.adapters
+        if registry is None:
+            registry = AdapterRegistry(UserState(app_data_root()))
+        return {row['id'] for row in registry.catalog()['adapters']}
+
+    def read(self) -> dict:
         with self.lock:
             manifest = self.state.manifest()
             return _library_record(self._records(manifest))
 
-    def _adapter_ids(self, manifest):
-        if self.state.profile_prefix and (
-            self.adapters is None or self.adapters.state.root == self.state.root
-        ):
-            return manifest['adapters']
-
-        registry = self.adapters or AdapterRegistry(UserState(app_data_root()))
-        return {row['id'] for row in registry.catalog()['adapters']}
-
-    def change(self, category, identifier, body, delete=False):
-        kind = next((kind for kind, name in PROFILE_CATEGORIES.items() if name == category), None)
-        if kind is None or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}', identifier):
+    def change(
+        self,
+        category: str,
+        identifier: str,
+        body: dict,
+        delete: bool = False,
+    ) -> dict:
+        kind = _CATEGORY_KINDS.get(category)
+        if kind is None or not _PROFILE_ID.fullmatch(identifier):
             raise ProjectError('Unknown profile.', 404)
 
         keys = ('revision',) if delete else ('revision', 'profile')
@@ -77,15 +102,22 @@ class ProfileLibrary:
 
         revision = body['revision']
         if type(revision) is not int or revision < 1:
-            raise ProjectError('A valid profile library revision is required.')
+            msg = 'A valid profile library revision is required.'
+            raise ProjectError(msg)
 
         with self.lock:
             manifest = self.state.manifest_for_update()
             library = self._records(manifest)
             records = library[category]
-            previous = next(
-                (item for item in records if item.id == identifier), None,
-            )
+
+            previous = None
+            previous_index = None
+            for index, item in enumerate(records):
+                if item.id == identifier:
+                    previous = item
+                    previous_index = index
+                    break
+
             updated = None
             if not delete:
                 payload = body['profile']
@@ -104,32 +136,36 @@ class ProfileLibrary:
 
             if updated == previous:
                 return _library_record(library)
+
             if revision != library['revision']:
-                message = (
+                msg = (
                     'Another save changed the profile library. '
                     'Reopen Profiles to load the latest version.'
                 )
-                raise ProjectError(message, 409)
+                raise ProjectError(msg, 409)
 
-            if updated:
-                name = updated.name.casefold()
-                duplicate_name = any(
-                    item.id != identifier and item.name.casefold() == name
-                    for item in records
-                )
-                if duplicate_name:
-                    raise ProjectError('A profile with this name already exists.')
+            if updated is not None:
+                target_name = updated.name.casefold()
+                for item in records:
+                    if (
+                        item.id != identifier
+                        and item.name.casefold() == target_name
+                    ):
+                        msg = 'A profile with this name already exists.'
+                        raise ProjectError(msg)
 
             if previous is None:
                 records.append(updated)
             elif delete:
-                records.remove(previous)
+                del records[previous_index]
             else:
-                records[records.index(previous)] = updated
+                records[previous_index] = updated
 
             library['revision'] += 1
             manifest['profileRevision'] = library['revision']
-            file, contents = None, None
+
+            file = None
+            contents = None
             if updated is not None:
                 record = updated.as_record()
                 file, contents = self.state.profile_file(kind, record)

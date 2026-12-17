@@ -1,28 +1,38 @@
 import logging
 import math
 import threading
-import time
-from bisect import bisect_right
 from fractions import Fraction
+from time import monotonic, sleep
 from uuid import UUID
 
 from filelock import Timeout
 
 from ..acquisition.sequence import check_camera_interval
 from ..host import capture_host_lock
-from ..profiles.definitions import current_synchronizer_profile, parse_profile_record
+from ..profiles.definitions import (
+    current_synchronizer_profile,
+    parse_profile_record,
+)
 from ..validation import ProjectError, check_internal_rate, object_fields
 from .dataset import CalibrationDataset
-from .rig import FixtureRig, SynchronizationLost
+from .rig import SynchronizationLost
+
+
+__all__ = [
+    'CalibrationService',
+    'check_timed_cameras',
+    'retain_flag',
+]
 
 LOG = logging.getLogger(__name__)
 
 
-def check_timed_cameras(workspace, rate):
+def check_timed_cameras(workspace: dict, rate: float) -> None:
     interval_us = Fraction(1_000_000) / Fraction(str(rate))
     profiles = {
         row['id']: row for row in workspace['opensync']['cameraProfiles']
     }
+
     for camera in workspace['project']['cameras']:
         record = profiles[camera['profileId']].copy()
         record.pop('archived', None)
@@ -30,47 +40,78 @@ def check_timed_cameras(workspace, rate):
         slot = camera['slot']
         settings = workspace['cameraFiles'][slot]
         depth = settings['bitDepth']
-        check_camera_interval(profile, settings['exposureUs'], interval_us, depth)
+        check_camera_interval(
+            profile,
+            settings['exposureUs'],
+            interval_us,
+            depth,
+        )
 
 
-def number(value, label, low, high):
-    valid = type(value) in (int, float) and low <= value <= high and math.isfinite(value)
-    if not valid:
-        message = f'{label} must be between {low:g} and {high:g}.'
-        raise ProjectError(message)
+def _check_number(value, label, low, high):
+    is_number = type(value) in (int, float) and math.isfinite(value)
+    in_range = (
+        is_number
+        and value >= low
+        and (high is None or value <= high)
+    )
+    if not in_range:
+        if high is not None:
+            msg = f'{label} must be between {low:g} and {high:g}.'
+        else:
+            msg = f'{label} must be at least {low:g}.'
+        raise ProjectError(msg)
 
     return value
 
 
-def retain_flag(value):
+def retain_flag(value) -> bool:
     if type(value) is not bool:
         raise ProjectError('Retain must be true or false.')
 
     return value
 
 
+def _used_camera_profiles(workspace, used_ids):
+    return {
+        row['id']: row
+        for row in workspace['opensync']['cameraProfiles']
+        if row['id'] in used_ids
+    }
+
+
 class CalibrationService:
-    def __init__(self, projects, rig_factory=FixtureRig, lock_path=None):
+    def __init__(
+        self,
+        projects,
+        rig_factory,
+        lock_path=None,
+    ) -> None:
         self.projects = projects
         self.rig_factory = rig_factory
-
         self.host = capture_host_lock(lock_path)
-
         self.guard = threading.RLock()
         self.owner = None
 
-    def dataset_for(self, project_id):
+    def dataset_for(self, project_id: str) -> CalibrationDataset:
         folder = self.projects.data_path(project_id, 'calibration')
         return CalibrationDataset(folder)
 
-    def open(self, project_id, token, *, retain=True):
+    def open(
+        self,
+        project_id: str,
+        token: str,
+        *,
+        retain: bool = True,
+    ) -> dict:
         retain_flag(retain)
 
         try:
             if str(UUID(token)) != token:
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
-            raise ProjectError('A valid calibration session ID is required.') from None
+            msg = 'A valid calibration session ID is required.'
+            raise ProjectError(msg) from None
 
         with self.guard:
             if self.owner:
@@ -82,8 +123,11 @@ class CalibrationService:
             try:
                 self.host.acquire()
             except Timeout:
-                message = 'Another acquisition or camera utility is using the capture host.'
-                raise ProjectError(message, 409) from None
+                msg = (
+                    'Another acquisition or camera utility is using the '
+                    'capture host.'
+                )
+                raise ProjectError(msg, 409) from None
 
             try:
                 self.dataset = self.dataset_for(project_id)
@@ -108,11 +152,14 @@ class CalibrationService:
             sync = workspace['project']['synchronizer']
             self.sync_assigned = sync['deviceId'] is not None
             self.profile = next(
-                (row for row in workspace['opensync']['profiles']
-                 if row['id'] == sync['profileId']),
+                (
+                    row
+                    for row in workspace['opensync']['profiles']
+                    if row['id'] == sync['profileId']
+                ),
                 None,
             )
-            self.heartbeat = time.monotonic()
+            self.heartbeat = monotonic()
 
             try:
                 self.rig.open()
@@ -124,14 +171,15 @@ class CalibrationService:
                     self.state = 'fault'
                     self._report(cleanup_error)
                     self._watch(self.owner)
-                    message = (
-                        f'Opening failed and cleanup requires another Exit attempt: {cleanup_error}'
+                    msg = (
+                        'Opening failed and cleanup requires another Exit '
+                        f'attempt: {cleanup_error}'
                     )
-                    raise ProjectError(message, 503) from cleanup_error
+                    raise ProjectError(msg, 503) from cleanup_error
                 self._release()
                 raise
-            self._watch(self.owner)
 
+            self._watch(self.owner)
             return self.snapshot()
 
     def _watch(self, owner):
@@ -144,19 +192,24 @@ class CalibrationService:
 
     def _check(self, project_id, token):
         if self.owner != (project_id, token):
-            message = (
+            msg = (
                 'Another utility owns the capture host.'
                 if self.owner
                 else 'This calibration session has ended.'
             )
-            raise ProjectError(message, 409)
+            raise ProjectError(msg, 409)
 
-        self.heartbeat = time.monotonic()
+        self.heartbeat = monotonic()
 
-    def snapshot(self):
+    def snapshot(self) -> dict:
         if not self.ready:
-            raise ProjectError('Opening the cameras failed. Choose Exit to retry cleanup.', 503)
+            msg = (
+                'Opening the cameras failed. Choose Exit to retry cleanup.'
+            )
+            raise ProjectError(msg, 503)
 
+        sync_ready = self.sync_assigned and self.rig.sync_available
+        groups = [group for group, _ in reversed(self.pending.values())]
         return {
             'state': self.state,
             'cameras': self.rig.cameras,
@@ -165,15 +218,15 @@ class CalibrationService:
             'supportsTrigger': self.rig.supports_trigger,
             'rateLimits': [self.rig.min_rate, self.rig.max_rate],
             'source': self.rig.source,
-            'canAcquire': bool(self.rig.cameras and self.sync_assigned),
+            'canAcquire': bool(self.rig.cameras and sync_ready),
             'retain': self.retain,
-            'groups': [group for group, _ in reversed(self.pending.values())],
+            'groups': groups,
             'savedGroups': self.saved_groups,
             'error': self.error,
             'errorId': self.error_id,
         }
 
-    def status(self, project_id, token):
+    def status(self, project_id: str, token: str) -> dict:
         with self.guard:
             self._check(project_id, token)
             return self.snapshot()
@@ -186,21 +239,21 @@ class CalibrationService:
     def _run(self, owner):
         wait = 0.005
         while True:
-            time.sleep(wait)
+            sleep(wait)
             wait = 0.005
 
             with self.guard:
                 if self.owner is not owner:
                     return
 
-                if time.monotonic() - self.heartbeat > 150:
+                if monotonic() - self.heartbeat > 150:
                     try:
                         self._close()
                         return
                     except Exception as error:
                         self.state = 'fault'
                         self._report(error)
-                        self.heartbeat = time.monotonic()
+                        self.heartbeat = monotonic()
 
                 if self.state not in ('timed', 'triggered'):
                     wait = 0.05
@@ -212,15 +265,19 @@ class CalibrationService:
                         continue
 
                     self._accept(packet)
-                    wait = 0  # Yield the lock, then drain queued hardware frames immediately.
+                    # Yield the lock, then drain queued frames immediately.
+                    wait = 0
                 except SynchronizationLost as error:
                     try:
                         self.rig.stop()
                         self.rig.start(self.state, self.rate)
                         self.last_trigger = None
                         self.last_frames = {}
-                        message = f'{error} Group discarded. Cameras are synchronized again.'
-                        self._report(message)
+                        msg = (
+                            f'{error} Group discarded. Cameras are '
+                            'synchronized again.'
+                        )
+                        self._report(msg)
                     except Exception as recovery_error:
                         self._fault(recovery_error)
                 except Exception as error:
@@ -234,37 +291,24 @@ class CalibrationService:
             identity is None
             or identity == self.last_trigger
             or set(frames) != expected
-            or any(frame['triggerId'] != identity for frame in frames.values())
+            or any(
+                frame['triggerId'] != identity for frame in frames.values()
+            )
         )
         if invalid_group:
-            raise SynchronizationLost('A frame was missing or out of sequence.')
+            msg = 'A frame was missing or out of sequence.'
+            raise SynchronizationLost(msg)
 
         self.last_trigger = identity
         self.last_frames = frames
-
-        timestamp = next(iter(frames.values())).get('triggerTimeNs')
-        if timestamp is None:
-            # Physical groups use the settings in effect when received.
-            index = len(self.capture_history) - 1
-        else:
-            index = bisect_right(
-                self.capture_history, timestamp, key=lambda entry: entry[0],
-            ) - 1
-            if index < 0:
-                message = 'Capture predates the available settings.'
-                raise SynchronizationLost(message)
-
-        self.capture_history = self.capture_history[index:]
-        _, pose = self.capture_history[0]
-        if pose is None:
+        if not self.retain:
             return
 
-        position, units = pose
         group = {
             'number': self.next_id,
             'triggerId': identity,
-            'z': position,
-            'units': units if position is not None else None,
+            'z': self.z,
+            'units': self.units if self.z is not None else None,
             'frames': [],
         }
         images = {}
@@ -283,24 +327,14 @@ class CalibrationService:
         self.pending[self.next_id] = (group, images)
         self.next_id += 1
 
-    def _retained_pose(self):
-        # None means display only. A recorded capture can itself have an unspecified Z.
-        return (self.z, self.units) if self.retain else None
-
-    def _remember_capture_settings(self):
-        if self.state in ('timed', 'triggered'):
-            pose = self._retained_pose()
-            if pose != self.capture_history[-1][1]:
-                self.capture_history.append((time.perf_counter_ns(), pose))
-
     def _fault(self, error):
         self.state = 'fault'
 
         try:
             self.rig.stop()
         except Exception as stop_error:
-            message = f'{error} Stop could not be confirmed: {stop_error}'
-            self._report(message)
+            msg = f'{error} Stop could not be confirmed: {stop_error}'
+            self._report(msg)
         else:
             self._report(error)
 
@@ -328,15 +362,24 @@ class CalibrationService:
         self.state = 'idle'
         self.last_frames = {}
 
-    def action(self, project_id, token, action, data):
+    def action(
+        self,
+        project_id: str,
+        token: str,
+        action: str,
+        data: dict,
+    ) -> dict:
         with self.guard:
             if action == 'close' and self.owner != (project_id, token):
                 return {'state': 'closed'}
 
             self._check(project_id, token)
             if not self.ready and action != 'close':
-                message = 'Exit the incomplete camera session before starting another.'
-                raise ProjectError(message, 409)
+                msg = (
+                    'Exit the incomplete camera session before starting '
+                    'another.'
+                )
+                raise ProjectError(msg, 409)
 
             if action in ('close', 'stop'):
                 object_fields(data, ())
@@ -353,7 +396,6 @@ class CalibrationService:
             elif action == 'retain':
                 object_fields(data, ('retain',), ('retain',))
                 self.retain = retain_flag(data['retain'])
-                self._remember_capture_settings()
 
             elif action == 'settings':
                 self._apply_settings(data)
@@ -364,8 +406,11 @@ class CalibrationService:
             elif action == 'trigger':
                 object_fields(data, ())
                 if self.state != 'triggered' or not self.rig.supports_trigger:
-                    message = 'On-screen triggering is unavailable for this acquisition.'
-                    raise ProjectError(message, 409)
+                    msg = (
+                        'On-screen triggering is unavailable for this '
+                        'acquisition.'
+                    )
+                    raise ProjectError(msg, 409)
                 self.rig.software_trigger()
 
             elif action in ('remove', 'clear', 'save'):
@@ -394,7 +439,7 @@ class CalibrationService:
             try:
                 self.saved_groups = self.dataset.save(self.pending.values())
             finally:
-                self.heartbeat = time.monotonic()
+                self.heartbeat = monotonic()
 
         self.pending.clear()
 
@@ -403,7 +448,11 @@ class CalibrationService:
         object_fields(data, fields, fields)
 
         z = data['z']
-        if z is not None and (type(z) not in (int, float) or not -1e308 <= z <= 1e308):
+        invalid_z = (
+            z is not None
+            and (type(z) not in (int, float) or not -1e308 <= z <= 1e308)
+        )
+        if invalid_z:
             raise ProjectError('Z position must be a finite number.')
 
         units = data['units']
@@ -412,46 +461,42 @@ class CalibrationService:
 
         self.z = z
         self.units = units
-        self._remember_capture_settings()
 
     def _refresh_rig_settings(self, current, profile):
         previous = self.workspace
         cameras = previous['project']['cameras']
         if current['project']['cameras'] != cameras:
-            message = 'Camera assignments changed. Reopen Calibration Images.'
-            raise ProjectError(message, 409)
+            msg = 'Camera assignments changed. Reopen Calibration Images.'
+            raise ProjectError(msg, 409)
 
         used = {row['profileId'] for row in cameras}
-
-        def profiles(workspace):
-            return {
-                row['id']: row
-                for row in workspace['opensync']['cameraProfiles']
-                if row['id'] in used
-            }
-
         same_inputs = profile is None or all(
             profile[key] == self.profile[key]
             for key in ('externalTrigger', 'externalGate')
         )
+        same_profiles = (
+            _used_camera_profiles(current, used)
+            == _used_camera_profiles(previous, used)
+        )
         if (
             same_inputs
             and current['cameraFiles'] == previous['cameraFiles']
-            and profiles(current) == profiles(previous)
+            and same_profiles
         ):
             return
 
         # Keep the session's wiring and device identities pinned.
+        updated_profiles = [
+            profile if profile and row['id'] == profile['id'] else row
+            for row in previous['opensync']['profiles']
+        ]
         updated = {
             **previous,
             'cameraFiles': current['cameraFiles'],
             'opensync': {
                 **previous['opensync'],
                 'cameraProfiles': current['opensync']['cameraProfiles'],
-                'profiles': [
-                    profile if profile and row['id'] == profile['id'] else row
-                    for row in previous['opensync']['profiles']
-                ],
+                'profiles': updated_profiles,
             },
         }
         rig = self.rig_factory(updated)
@@ -464,8 +509,8 @@ class CalibrationService:
             except Exception as cleanup:
                 self.rig = rig
                 self.ready = False
-                message = f'{error}. Camera cleanup failed: {cleanup}'
-                raise ProjectError(message, 503) from cleanup
+                msg = f'{error}. Camera cleanup failed: {cleanup}'
+                raise ProjectError(msg, 503) from cleanup
             raise
 
         self.rig = rig
@@ -477,34 +522,44 @@ class CalibrationService:
 
         mode = data['mode']
         if mode not in ('timed', 'triggered') or self.state != 'idle':
-            raise ProjectError('Stop the current acquisition before starting another.', 409)
+            msg = 'Stop the current acquisition before starting another.'
+            raise ProjectError(msg, 409)
 
         if not self.rig.cameras or not self.sync_assigned:
-            raise ProjectError('Assign cameras and a synchronizer before acquisition.', 409)
+            msg = 'Assign cameras and a synchronizer before acquisition.'
+            raise ProjectError(msg, 409)
+
+        if not self.rig.sync_available:
+            msg = (
+                'Connect the assigned synchronizer before starting '
+                'calibration acquisition.'
+            )
+            raise ProjectError(msg, 409)
 
         current = self.projects.load(self.owner[0])
         profile = current_synchronizer_profile(
-            self.profile, current['opensync']['profiles'],
+            self.profile,
+            current['opensync']['profiles'],
         )
         if mode == 'triggered' and not profile['externalTrigger']:
-            raise ProjectError('On trigger requires an external trigger input.')
+            msg = 'On trigger requires an external trigger input.'
+            raise ProjectError(msg)
 
         self.rate = None
         if mode == 'timed':
-            rate = number(
+            rate = _check_number(
                 data['rate'],
                 'Rate (Hz)',
                 self.rig.min_rate,
                 self.rig.max_rate,
             )
             if rate <= 0 or not math.isfinite(1_000_000_000 / rate):
-                raise ProjectError('Choose a positive, usable timed rate.')
+                msg = 'Choose a positive, usable timed rate.'
+                raise ProjectError(msg)
 
             check_internal_rate(profile, rate)
             check_timed_cameras(current, rate)
             self.rate = rate
-
-        self.capture_history = [(0, self._retained_pose())]
 
         try:
             self._refresh_rig_settings(current, profile)
@@ -525,7 +580,7 @@ class CalibrationService:
 
         raise ProjectError('Choose a participating camera.', 404)
 
-    def preview(self, project_id, token, slot):
+    def preview(self, project_id: str, token: str, slot: str):
         with self.guard:
             self._check(project_id, token)
             if not self.ready or self.state != 'idle':
@@ -543,9 +598,15 @@ class CalibrationService:
                     raise
                 raise ProjectError(self.error, 503) from error
             finally:
-                self.heartbeat = time.monotonic()
+                self.heartbeat = monotonic()
 
-    def image(self, project_id, token, slot, group):
+    def image(
+        self,
+        project_id: str,
+        token: str,
+        slot: str,
+        group: int | None,
+    ):
         with self.guard:
             self._check(project_id, token)
             if group is not None:

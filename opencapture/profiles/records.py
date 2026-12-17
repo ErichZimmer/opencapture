@@ -3,6 +3,16 @@ from typing import ClassVar
 
 from ..validation import DEFAULT_EXPOSURE_US
 
+
+__all__ = [
+    'CameraProfile',
+    'DiodeLaserProfile',
+    'FlashlampLaserProfile',
+    'OscillatorTiming',
+    'SynchronizerProfile',
+    'TimingValue',
+]
+
 TimingValue = int | float | None
 
 
@@ -11,6 +21,8 @@ class CameraProfile:
     id: str
     name: str
     adapter: str
+    resolution_x: int
+    resolution_y: int
     bit_depths: tuple[str, ...]
     timing_by_depth: dict
     trigger_input: int | None = None
@@ -30,21 +42,23 @@ class CameraProfile:
     fixed_exposures: bool = False
     piv_exposure: dict | None = None
 
-    def measured_margins(self):
+    def measured_margins(self) -> dict[str, TimingValue]:
         return {
             'triggerJitterUs': self.trigger_jitter_us,
             'exposureJitterUs': self.exposure_jitter_us,
             'blindTimeUs': self.blind_time_us,
         }
 
-    def timing(self, depth):
+    def timing(self, depth: str) -> dict:
         return self.timing_by_depth[depth]
 
-    def as_record(self):
+    def as_record(self) -> dict:
         record = {
             'id': self.id,
             'name': self.name,
             'adapter': self.adapter,
+            'resolutionX': self.resolution_x,
+            'resolutionY': self.resolution_y,
             'minGainDb': self.min_gain_db,
             'maxGainDb': self.max_gain_db,
             'sensorBinning': self.sensor_binning,
@@ -56,8 +70,10 @@ class CameraProfile:
         for key, value in self.measured_margins().items():
             if value is not None:
                 record[key] = value
+
         record['timingByDepth'] = {
-            depth: timing.copy() for depth, timing in self.timing_by_depth.items()
+            depth: timing.copy()
+            for depth, timing in self.timing_by_depth.items()
         }
         record['pivShutter'] = self.piv_shutter
         if self.piv_shutter:
@@ -87,7 +103,7 @@ class SynchronizerProfile:
     min_external_rate_hz: TimingValue = None
     max_external_rate_hz: TimingValue = None
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'id': self.id,
             'name': self.name,
@@ -110,7 +126,7 @@ class OscillatorTiming:
     full_power_delay_us: TimingValue = None
     low_power_delay_us: TimingValue = None
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'flashlampWidthUs': self.flashlamp_width_us,
             'qSwitchWidthUs': self.q_switch_width_us,
@@ -132,10 +148,10 @@ class FlashlampLaserProfile:
     fundamental_frequency_hz: TimingValue = None
 
     @property
-    def max_frequency_hz(self):
+    def max_frequency_hz(self) -> TimingValue:
         return self.fundamental_frequency_hz
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'id': self.id,
             'name': self.name,
@@ -160,7 +176,7 @@ class DiodeLaserProfile:
     max_duration_us: TimingValue = None
     max_frequency_hz: TimingValue = None
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'id': self.id,
             'name': self.name,

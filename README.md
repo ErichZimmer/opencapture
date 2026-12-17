@@ -1,156 +1,126 @@
 # OpenCapture
 
-![OpenCapture workspace showing the project tree, assigned devices, image viewer, and acquisition controls](./assets/opencapture-workspace.png)
+OpenCapture is open-source laboratory acquisition software for Particle Image Velocimetry (PIV) and fluid velocimetry experiments. Part of the OpenPIV ecosystem, it coordinates hardware-triggered camera exposures, pulse synchronization, and laser illumination through a local browser workspace and a reproducible YAML command-line interface.
 
-OpenCapture coordinates camera exposures and illumination for particle
-image velocimetry (PIV). In the local browser workspace, you can check
-focus, set the time between exposures, and record images from one or
-more cameras.
+![OpenCapture Visualize Timing dialog showing synchronizer flashlamp, Q-switch, and camera trigger channels with interactive A and B cursors](./assets/opencapture-timing.png)
 
-Each project keeps equipment assignments, acquisition settings, and
-images together. A shared library of camera, synchronizer, and laser
-profiles lets you reuse the same equipment settings across projects.
-Projects use `setupVersion: 2` and keep settings for each assigned camera
-in `devices/<slot>.json`. Opening an incompatible project or profile
-reports an error and preserves the saved files. The
-[experiment YAML guide](./docs/experiment-yaml.md) describes the format
-used by the CLI and exported captures.
+## Overview
 
-OpenCapture records single exposures, double-exposure image pairs, and
-autocorrelation frames. You can also collect
-[calibration images](./docs/calibration.md) from all assigned cameras
-and record the plate position with each group. You can review saved
-TIFFs in the image viewer even when the equipment is disconnected.
+OpenCapture provides a unified capture host for preparing, validating, and executing finite multi-camera image acquisitions. Experiments can be configured interactively in the browser workspace or executed reproducibly from versioned experiment YAML files; both entry points share the same Python acquisition service, validation rules, and dataset writer.
 
-## Default supported hardware
+Each project stores equipment assignments, per-camera settings (`devices/<slot>.json`), calibration sets, and acquired image runs together, while a shared profile library enables reuse of camera, synchronizer, and laser definitions across projects. A built-in simulation mode (`--demo` / `--simulate`) allows full workflow testing without connected laboratory hardware.
 
-| Equipment | Models |
+## Capabilities
+
+- **PIV acquisition modes:** Single exposure, double-exposure A/B image pairs, and single-exposure double-pulse autocorrelation.
+- **Synchronized multi-camera control:** Coordinates one or more GenICam/GenTL cameras with hardware triggers, external trigger/gate inputs, and pulse timing visualization.
+- **Calibration capture:** Collects synchronized multi-camera calibration groups with optional calibration-plate Z-position metadata and versioned history.
+- **Pre-capture verification and buffering:** Displays a pre-capture summary (frame counts, timing, and estimated memory usage), buffers runs in RAM, and writes lossless uncompressed 8-bit (`Mono8`) and 16-bit (`Mono10`/`Mono12`/`Mono16`) grayscale TIFFs with frame indices (`frames.csv`) and run reports (`run.yaml`).
+- **Offline inspection:** Browse saved project TIFFs when hardware is disconnected, with optional display contrast scaling (**Preferences → Autoscale images**) that leaves saved pixel data unchanged.
+
+## Supported hardware
+
+OpenCapture (`0.4.0`) includes bundled equipment profiles for the following laboratory hardware:
+
+| Equipment | Bundled profiles |
 | --- | --- |
-| Cameras | Basler acA2500-60um and Basler a2a1920-160umBAS |
-| Synchronizer | OpenSync |
-| Lasers | OpenLDS (diode) and EverGreen 200 mJ (flashlamp) |
+| Cameras | Basler `acA2500-60um`, Basler `a2A1920-160umBAS` |
+| Synchronizer | [OpenSync](https://github.com/ErichZimmer/OpenSync) |
+| Lasers | `EverGreen 200` (flashlamp), `OpenLDS` (diode) |
 
-OpenCapture v3 includes profiles for both Basler cameras and OpenSync.
-Neither laser has a bundled preset. You configure laser timing in a
-laser profile, and OpenCapture sends the timing signals through the
-synchronizer.
+Camera acquisition uses the GenICam/GenTL standard via Harvester 1.4.3, supporting additional USB3 Vision and GigE Vision cameras through vendor GenTL producers (`.cti`). Additional camera and synchronizer hardware can be integrated through custom Python adapters managed in the workspace (**Adapters → Manage Adapters…**).
+
+## Installation
+
+### Requirements
+
+- Python `>= 3.11`
+- A 64-bit vendor GenTL SDK (e.g., Basler pylon) for physical camera acquisition (not required for `--demo` / `--simulate` mode)
+
+### Install from source
+
+OpenCapture `0.4.0` is not yet published on PyPI. Install from a local checkout:
+
+```sh
+git clone https://github.com/ErichZimmer/opencapture.git
+cd opencapture
+pip install .
+```
+
+### Optional SHA-256 locked install (`uv`)
+
+For audited capture hosts, install the SHA-256-verified dependency set from `requirements.lock` (exported from `uv.lock`) before installing OpenCapture with `--no-deps`:
+
+```sh
+uv pip install --require-hashes --no-build -r requirements.lock
+uv pip install --no-deps .
+uv pip check
+```
+
+### Camera GenTL runtime setup
+
+OpenCapture discovers installed 64-bit vendor GenTL producers (`.cti`) automatically via the `GENICAM_GENTL64_PATH` environment variable set by standard vendor SDKs (such as Basler pylon). Install the vendor's transport drivers and runtime libraries for your operating system.
+
+To register a local or custom vendor producer bundle into OpenCapture's managed state (`~/.opencapture/adapters/cti/<vendor>/`), run:
+
+```sh
+opencapture install-cti <vendor> path/to/producer.cti
+```
+
+*Platform note:* On macOS, automatic available-RAM capacity checks are not enforced during RAM-buffered captures; monitor host memory usage manually on large runs.
 
 ## Quick start
 
+Launch the local browser workspace:
+
 ```sh
-pip install opencapture
+opencapture                 # hardware mode
+opencapture serve --demo    # simulated equipment mode
 ```
 
-OpenCapture is not yet published on PyPI, so this command does not
-currently install it.
-
-The Meson build selects the Basler USB3 and GigE producers for the
-capture host. The repository stores them under
-`external/cti/basler/<platform>/` with Basler's license and third-party
-notices. The wheel includes the selected bundle. On first use OpenCapture
-copies it into `~/.opencapture/adapters/cti/basler/` and indexes the
-files in its SHA-256 manifest.
-
-| Build target | Bundled Basler producer source |
-| --- | --- |
-| Windows x86-64 | [pylon 26.01 Windows x64 runtime](https://www.baslerweb.com/en/software/pylon/) |
-| Linux x86-64 | [pylon 7.5.0.15658 Linux SDK](https://downloads-ctf.baslerweb.com/dg51pdwahxgw/16EbjATpV78LtOFUQ1VpJM/ab3db40227afb59df3eb1cccf0c5addc/pylon-7.5.0.15658-linux-x86_64_debs.tar.gz) |
-| macOS Intel or Apple Silicon | [pylon framework from the official pypylon 26.10 wheels](https://pypi.org/project/pypylon/26.10/#files) |
-
-Install compatible Basler runtime libraries and transport drivers on
-the host. On macOS the producers load the pylon framework's
-`libgxapi.16.dylib` and `libuxapi.15.dylib`. Make the framework's
-`Libraries` directory available to the dynamic loader.
-
-Build a source distribution and a wheel from a committed checkout with
-`python -m build`. For reproducible wheel timestamps, set
-`SOURCE_DATE_EPOCH` to a fixed Unix timestamp before building.
-
-Use `install-cti` to register additional vendor bundles:
+Verify connected devices and run reproducible YAML captures from the CLI:
 
 ```sh
-opencapture install-cti vendor path/to/producer.cti
 opencapture devices
+opencapture validate experiment.yaml --projects /path/to/projects
+opencapture run experiment.yaml --projects /path/to/projects
+opencapture run experiment.yaml --simulate --projects /path/to/projects
 ```
 
-Run `opencapture` to open the workspace. Run `opencapture serve --demo`
-to work with simulated equipment.
-
-The GenICam adapter uses Harvester 1.4.3 for acquisition. OpenCapture
-verifies the bundles under `~/.opencapture/adapters/cti/<vendor>/`.
-Install any transport driver required by the vendor. In **Devices →
-Assign Cameras**, refresh the inventory, choose a camera and save its
-profile and slot. Use **Calibration Images → Software Trigger** to check
-the camera and its assigned settings with a single exposure.
-
-## Creating and loading projects
-
-On first launch, the workspace shows **No project open**. OpenCapture keeps
-its project registry at `~/.opencapture/projects/locations.json` and its
-registry lock at `~/.opencapture/projects/locks/registry.lock`. Startup
-prepares this app data. Project folders appear when you create a project or
-copy one yourself. The same behavior applies to `opencapture serve --demo`,
-which uses simulated equipment.
-
-- **Projects → Create Project…** suggests `PIV Experiments` in the capture
-  host user's home directory. Keep that parent, enter a different existing
-  directory, or choose **Browse…**. Browse opens at the host user's home
-  even if the suggested parent does not yet exist. Check **Project path**
-  before clicking **Create Project**. Confirming creates the suggested
-  parent if needed and saves the new project in its own named folder.
-- **Projects → Load Project…** opens a folder picker on the capture host.
-  Select the folder containing `project.json`. OpenCapture validates the
-  project and records its location. Use this command for existing projects,
-  including projects in the former `OpenCapture Projects` directory. If
-  you move or copy a registered project, loading that folder updates the
-  location for the same project ID.
-- **Projects → Remove Projects…** lists registered project names and
-  directories. Select the projects, click **Remove**, and confirm with
-  **OK**. By default their folders are kept and can be loaded again.
-  Select **Remove data** to permanently delete those folders and their
-  contents. **Cancel** returns to the list with your selection intact.
-- Different project IDs need distinct names. OpenCapture compares names
-  without regard to case. If a name conflicts, dismiss the error with **OK**.
-  During Create, the form keeps your entries so you can change the name
-  and try again. During Load, the workspace keeps its current selection.
-
-To suggest a different parent at launch, pass `--projects DIRECTORY` to
-`opencapture serve` or set `OPENCAPTURE_PROJECT_ROOT`. The command-line
-option takes precedence. For a YAML capture, `validate` and `run` require
-an explicitly selected, existing destination root. See the
-[experiment YAML guide](./docs/experiment-yaml.md#destinations-and-saved-projects).
-
-### Files written by the capture host
-
-| Action | Files and directories |
-| --- | --- |
-| Install the wheel | Python installs OpenCapture, including the examples, in the selected Python environment. |
-| Start the server for the first time | The host creates `~/.opencapture/` with `manifest.json`, `profiles/`, `adapters/`, the bundled `adapters/cti/basler/` files, and the project registry and lock listed above. CTI installation uses a temporary directory under `adapters/cti/`. |
-| Start again | The host verifies the managed files and reuses the registry. State operations use `opencapture-state-<hash>.lock` in the operating system's temporary directory. Managed file replacements are staged as `.opencapture-temporary-*` inside app data. |
-| Open or cancel the project picker | Browsing leaves the registry and the selected parent directory unchanged. |
-| Create Project | The host stages the new project in a temporary `.create-*` directory under the selected parent, publishes the named project there, then returns it in the workspace. The registry and its SHA-256 manifest are updated during creation. |
-| Load Project | The host reads the selected project and updates the registry and manifest if its location or registered name has changed. |
-| Remove Projects | Confirmation removes the selected registrations and updates the manifest. If **Remove data** is checked, the host also deletes each selected project folder. A deletion error leaves that project registered. |
-
-The project registry lock coordinates OpenCapture processes using the same
-user state. Device access uses a separate host lock, normally
-`opencapture-acquisition.lock` in the operating system's temporary directory.
-Web captures and project removal also use `opencapture-project-<hash>.lock`
-in that directory, keyed by the project folder. A capture holds this lock
-until frame review and cleanup finish. Windows keeps the empty lock file
-for reuse. The operating system releases ownership when the server exits.
-
-### Trying an example project
-
-The package includes `jet-experiment` and `wake-experiment` under
-`opencapture/samples/`. To find the samples in your installed copy, run
-this command in the Python environment where you installed OpenCapture.
+To try a bundled sample project (`jet-experiment` or `wake-experiment`), locate `opencapture/samples/` in your Python environment, copy a sample folder to a writable directory, start `opencapture serve --demo`, and open it via **Projects → Load Project…**.
 
 ```sh
 python -c "from pathlib import Path; import opencapture; print(Path(opencapture.__file__).parent / 'samples')"
 ```
 
-In your file manager, copy either whole example folder and paste it into
-a writable location on the capture host. Start `opencapture serve --demo`,
-choose **Projects → Load Project…**, and select the pasted folder. Your
-settings and captures will be saved in that copy.
+## Documentation
+
+Full documentation is hosted at [erichz.net/opencapture](https://erichz.net/opencapture/):
+
+- [User Guide](https://erichz.net/opencapture/users_guide/index.html) — installation, workspace menus, profiles, adapters, and timing visualization
+- [PIV Acquisition and Datasets](https://erichz.net/opencapture/users_guide/acquisition.html) — acquisition modes, run lifecycle, and RAM review
+- [Calibration Images](https://erichz.net/opencapture/users_guide/calibration.html) — multi-camera calibration workflow, Z-position tagging, and history archiving
+- [Bench Qualification](https://erichz.net/opencapture/users_guide/bench_qualification.html) — hardware verification procedures and evidence checklist
+- [API Reference](https://erichz.net/opencapture/api_reference/index.html) — CLI commands, [Experiment YAML v2](https://erichz.net/opencapture/api_reference/experiment_yaml.html), [dataset format](https://erichz.net/opencapture/api_reference/dataset_format.html), and Python modules
+- [Reference Manual (PDF)](https://erichz.net/opencapture/OpenCapture.pdf) — complete single-file PDF reference manual
+- [OpenSync](https://github.com/ErichZimmer/OpenSync) — companion open-source PIV pulse synchronizer
+
+## Development and testing
+
+OpenCapture uses `meson-python` for packaging. From a development checkout:
+
+```sh
+python opencapture/assets.py   # verify vendored browser and starter asset SHA-256 manifests
+pytest                         # run the test suite
+python -m build                # build source distribution and wheel
+```
+
+## Contributing
+
+Bug reports, hardware compatibility notes, and pull requests are welcome through the [GitHub issue tracker](https://github.com/ErichZimmer/opencapture/issues). When reporting hardware issues, include the camera model, GenTL producer/SDK version, synchronizer firmware version, and operating system.
+
+## License and acknowledgments
+
+OpenCapture is free software distributed under the terms of the GNU Affero General Public License v3.0 (AGPL-3.0). See [`LICENSE`](./LICENSE) for the full license text.
+
+Developed as part of the open-source [OpenPIV](https://github.com/OpenPIV) ecosystem.

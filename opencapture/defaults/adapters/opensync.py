@@ -1,1 +1,9 @@
-from opencapture.adapters.opensync import OpenSyncAdapter as synchronizer_adapter
+from opencapture.adapters.opensync import OpenSyncAdapter
+
+
+__all__ = [
+    'OpenSyncAdapter',
+    'synchronizer_adapter',
+]
+
+synchronizer_adapter = OpenSyncAdapter

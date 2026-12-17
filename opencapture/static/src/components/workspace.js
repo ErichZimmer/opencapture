@@ -1,5 +1,6 @@
 import {request} from '../api.js';
-import {bindCapture, showApply} from './acquisition.js';
+import {applyAutoscaleParam, autoscaleImages, setAutoscaleImages} from '../preferences.js';
+import {bindCapture, confirmCaptureStart, showApply} from './acquisition.js';
 import {showError} from './dialog.js';
 import {element as htmlElement, icon} from './controls.js';
 import { bindWorkspaceMenus } from './menus.js';
@@ -274,6 +275,8 @@ export function mountWorkspace(element, actions) {
     const save = form.querySelector('#capture-save');
     const apply = form.querySelector('#capture-apply');
     const startMode = form.querySelector('#capture-start-mode');
+    const frameLabel = nav.querySelector('[data-command="frame-label"]');
+    const autoscaleOption = nav.querySelector('[data-command="autoscale-images"]');
     const continueOnFault = nav.querySelector('[data-command="continue-on-frame-fault"]');
     const keepIncomplete = nav.querySelector('[data-command="keep-incomplete-capture"]');
     const capture = bindCapture(
@@ -331,6 +334,7 @@ export function mountWorkspace(element, actions) {
 
         const preview = new URL(original);
         preview.searchParams.set('preview', '1');
+        applyAutoscaleParam(preview);
         image.alt = name;
         image.src = preview.href;
 
@@ -459,6 +463,12 @@ export function mountWorkspace(element, actions) {
                     throw new Error('Enable Save TIFFs to run a recorded capture.');
                 }
 
+                const confirmed = await confirmCaptureStart(saved, primary);
+                if (!confirmed) {
+                    status.textContent = 'Acquisition settings saved';
+                    return;
+                }
+
                 await capture.start(saved, draft.start);
             }
         } catch (error) {
@@ -476,11 +486,71 @@ export function mountWorkspace(element, actions) {
         }
     }
 
+    function applyPreferences(preferences) {
+        const nextShowFilename = Boolean(preferences?.showFrameFilename);
+        const nextAutoscale = Boolean(preferences?.autoscaleImages);
+        const autoscaleChanged = nextAutoscale !== autoscaleImages();
+
+        showFilename = nextShowFilename;
+        frameLabel.setAttribute('aria-checked', String(showFilename));
+        filename.hidden = image.hidden || !showFilename;
+
+        setAutoscaleImages(nextAutoscale);
+        autoscaleOption.setAttribute('aria-checked', String(nextAutoscale));
+
+        if (autoscaleChanged) {
+            const selected = tree.querySelector('[data-image][aria-current="true"]');
+            if (selected) {
+                void selectImage(selected);
+            }
+        }
+    }
+
     async function activate(command, trigger) {
         if (command === 'frame-label') {
+            const previous = showFilename;
             showFilename = !showFilename;
-            nav.querySelector('[data-command="frame-label"]').setAttribute('aria-checked', String(showFilename));
+            frameLabel.setAttribute('aria-checked', String(showFilename));
             filename.hidden = image.hidden || !showFilename;
+
+            if (snapshot && actions.savePreferences) {
+                try {
+                    await actions.savePreferences({showFrameFilename: showFilename});
+                } catch (error) {
+                    showFilename = previous;
+                    frameLabel.setAttribute('aria-checked', String(showFilename));
+                    filename.hidden = image.hidden || !showFilename;
+                    await showError('Preferences could not be saved', error, trigger);
+                }
+            }
+
+            return;
+        }
+
+        if (command === 'autoscale-images') {
+            const previous = autoscaleImages();
+            const enabled = setAutoscaleImages(!previous);
+            autoscaleOption.setAttribute('aria-checked', String(enabled));
+
+            const selected = tree.querySelector('[data-image][aria-current="true"]');
+            if (selected) {
+                void selectImage(selected);
+            }
+
+            if (snapshot && actions.savePreferences) {
+                try {
+                    await actions.savePreferences({autoscaleImages: enabled});
+                } catch (error) {
+                    setAutoscaleImages(previous);
+                    autoscaleOption.setAttribute('aria-checked', String(previous));
+                    const active = tree.querySelector('[data-image][aria-current="true"]');
+                    if (active) {
+                        void selectImage(active);
+                    }
+                    await showError('Preferences could not be saved', error, trigger);
+                }
+            }
+
             return;
         }
 
@@ -488,9 +558,28 @@ export function mountWorkspace(element, actions) {
             const option = command === 'keep-incomplete-capture'
                 ? keepIncomplete
                 : continueOnFault;
-            const checked = option.getAttribute('aria-checked') === 'true';
-            option.setAttribute('aria-checked', String(!checked));
-            editAcquisition();
+            const previous = option.getAttribute('aria-checked') === 'true';
+            const nextValue = !previous;
+            option.setAttribute('aria-checked', String(nextValue));
+
+            if (snapshot && actions.saveAcquisitionPreference) {
+                const patch = command === 'keep-incomplete-capture'
+                    ? {keepIncompleteCapture: nextValue}
+                    : {onOvertrigger: nextValue ? 'continue' : 'stop'};
+
+                try {
+                    const savedProject = await actions.saveAcquisitionPreference(patch);
+                    if (savedProject) {
+                        acquisitionProject = savedProject;
+                    }
+                } catch (error) {
+                    option.setAttribute('aria-checked', String(previous));
+                    await showError('Preferences could not be saved', error, trigger);
+                }
+            } else {
+                editAcquisition();
+            }
+
             return;
         }
 
@@ -567,6 +656,7 @@ export function mountWorkspace(element, actions) {
             snapshot = null;
             acquisitionProject = undefined;
             folders = undefined;
+            applyPreferences(null);
 
             tree.replaceChildren();
             devices.replaceChildren();
@@ -579,6 +669,7 @@ export function mountWorkspace(element, actions) {
         const changed = snapshot?.project.id !== next.project.id || snapshot?.projectPath !== next.projectPath;
         const renamed = snapshot?.project.name !== next.project.name;
         snapshot = next;
+        applyPreferences(next.project.preferences);
 
         const profile = findDevice(next.opensync.profiles, next.project.synchronizer.profileId);
         const minimum = profile?.minExternalRateHz;
@@ -601,7 +692,6 @@ export function mountWorkspace(element, actions) {
         energy.closest('label').hidden = diode;
         duration.disabled = !diode;
         duration.closest('label').hidden = !diode;
-        duration.placeholder = 'Profile default';
 
         if (changed) {
             capture.select(next.project);

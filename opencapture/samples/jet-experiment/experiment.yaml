@@ -17,7 +17,7 @@ capture:
   on_overtrigger: stop
   keep_incomplete_capture: false
   save_tiffs: true
-  pulse_energy_percent: 25
+  pulse_energy_percent: 20
 cameras:
 - alias: cam0
   serial: '40192001'
@@ -26,6 +26,8 @@ cameras:
   profile:
     id: camera-a2a1920-160umbas
     name: a2A1920-160umBAS
+    resolutionX: 1920
+    resolutionY: 1200
     bitDepths:
     - Mono8
     - Mono12

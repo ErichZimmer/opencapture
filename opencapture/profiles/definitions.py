@@ -16,7 +16,23 @@ from .records import (
     SynchronizerProfile,
 )
 
-CAMERA_VALUES = (
+
+__all__ = [
+    'PROFILE_CATEGORIES',
+    'PROFILE_TYPES',
+    'current_synchronizer_profile',
+    'parse_profile',
+    'parse_profile_record',
+]
+
+PROFILE_CATEGORIES = {
+    'camera': 'cameraProfiles',
+    'synchronizer': 'profiles',
+    'laser': 'laserProfiles',
+}
+PROFILE_TYPES = tuple(PROFILE_CATEGORIES.values())
+
+_CAMERA_VALUES = (
     'triggerDelayUs',
     'minExposureUs',
     'maxExposureUs',
@@ -25,61 +41,20 @@ CAMERA_VALUES = (
     'exposureJitterUs',
     'blindTimeUs',
 )
-TRIGGER_RATES = (
+_TRIGGER_RATES = (
     'minInternalRateHz',
     'maxInternalRateHz',
     'minExternalRateHz',
     'maxExternalRateHz',
 )
-OSCILLATOR_VALUES = (
+_OSCILLATOR_VALUES = (
     'flashlampWidthUs',
     'qSwitchWidthUs',
     'qSwitchToLightDelayUs',
     'fullPowerDelayUs',
     'lowPowerDelayUs',
 )
-LASER_COMMON = ('minSeparationUs', 'maxSeparationUs', 'minFrequencyHz')
-PROFILE_CATEGORIES = {
-    'camera': 'cameraProfiles',
-    'synchronizer': 'profiles',
-    'laser': 'laserProfiles',
-}
-PROFILE_TYPES = tuple(PROFILE_CATEGORIES.values())
-
-
-def parse_profile_record(category, record):
-    if not isinstance(record, dict) or not isinstance(record.get('id'), str):
-        raise ProjectError('Invalid profile ID.', 409)
-
-    fields = {key: value for key, value in record.items() if key != 'id'}
-    return parse_profile(category, fields, record['id'])
-
-
-def check_profile_record(category, record):
-    return parse_profile_record(category, record).as_record()
-
-
-def validate_profile(category, payload, identifier):
-    return parse_profile(category, payload, identifier).as_record()
-
-
-def _check_numbers(source, keys):
-    for key in keys:
-        value = source.get(key)
-        if value is None:
-            continue
-
-        if type(value) not in (int, float) or not 0 <= value <= 1e308:
-            message = f'{key} must be a finite, nonnegative number or blank.'
-            raise ProjectError(message)
-
-
-def _check_limits(source, low, high):
-    minimum = source.get(low)
-    maximum = source.get(high)
-
-    if minimum is not None and maximum is not None and minimum > maximum:
-        raise ProjectError(f'{low} cannot exceed {high}.')
+_LASER_COMMON = ('minSeparationUs', 'maxSeparationUs', 'minFrequencyHz')
 
 
 def parse_profile(category, payload, identifier):
@@ -90,7 +65,8 @@ def parse_profile(category, payload, identifier):
 
     name = payload.get('name')
     if not isinstance(name, str) or not name.strip() or len(name) > 120:
-        raise ProjectError('Enter a profile name of up to 120 characters.')
+        msg = 'Enter a profile name of up to 120 characters.'
+        raise ProjectError(msg)
 
     name = name.strip()
     if category == 'laserProfiles':
@@ -98,7 +74,8 @@ def parse_profile(category, payload, identifier):
 
     adapter_id = payload.get('adapter')
     if not isinstance(adapter_id, str) or not ADAPTER_ID.fullmatch(adapter_id):
-        raise ProjectError('Use the lowercase ID of an installed adapter.')
+        msg = 'Use the lowercase ID of an installed adapter.'
+        raise ProjectError(msg)
 
     if category == 'profiles':
         return _synchronizer_profile(payload, identifier, name, adapter_id)
@@ -106,28 +83,64 @@ def parse_profile(category, payload, identifier):
     return _camera_profile(payload, identifier, name, adapter_id)
 
 
+def parse_profile_record(category, record):
+    if not isinstance(record, dict) or not isinstance(record.get('id'), str):
+        raise ProjectError('Invalid profile ID.', 409)
+
+    fields = {key: value for key, value in record.items() if key != 'id'}
+    return parse_profile(category, fields, record['id'])
+
+
 def current_synchronizer_profile(saved, profiles):
-    # Refresh input capabilities and rates. Output routing belongs to the project.
+    # Refresh input capabilities and rates; output routing stays with the
+    # project.
     for profile in profiles:
-        if profile['id'] == saved['id']:
-            return {
-                **saved,
-                'name': profile['name'],
-                'externalTrigger': profile['externalTrigger'],
-                'externalGate': profile['externalGate'],
-                **{key: profile.get(key) for key in TRIGGER_RATES},
-            }
+        if profile['id'] != saved['id']:
+            continue
+
+        updated = dict(saved)
+        updated['name'] = profile['name']
+        updated['externalTrigger'] = profile['externalTrigger']
+        updated['externalGate'] = profile['externalGate']
+        for key in _TRIGGER_RATES:
+            updated[key] = profile.get(key)
+        return updated
 
     return saved
 
 
+def _check_numbers(source, keys):
+    for key in keys:
+        value = source.get(key)
+        if value is None:
+            continue
+
+        if type(value) not in (int, float) or not 0 <= value <= 1e308:
+            msg = f'{key} must be a finite, nonnegative number or blank.'
+            raise ProjectError(msg)
+
+
+def _check_limits(source, low, high):
+    minimum = source.get(low)
+    maximum = source.get(high)
+
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise ProjectError(f'{low} cannot exceed {high}.')
+
+
 def _synchronizer_profile(payload, identifier, name, adapter):
-    required = ('adapter', 'outputChannels', 'externalTrigger', 'externalGate')
-    object_fields(payload, ('name', *required, *TRIGGER_RATES), required)
+    required = (
+        'adapter',
+        'outputChannels',
+        'externalTrigger',
+        'externalGate',
+    )
+    object_fields(payload, ('name', *required, *_TRIGGER_RATES), required)
 
     count = payload['outputChannels']
     if type(count) is not int or not 1 <= count <= MAX_PROFILE_CHANNELS:
-        raise ProjectError(f'Set 1 to {MAX_PROFILE_CHANNELS} output channels.')
+        msg = f'Set 1 to {MAX_PROFILE_CHANNELS} output channels.'
+        raise ProjectError(msg)
 
     for key in ('externalTrigger', 'externalGate'):
         if type(payload[key]) is not bool:
@@ -139,7 +152,7 @@ def _synchronizer_profile(payload, identifier, name, adapter):
         id=identifier,
         name=name,
         adapter=adapter,
-        output_channels=payload['outputChannels'],
+        output_channels=count,
         external_trigger=payload['externalTrigger'],
         external_gate=payload['externalGate'],
         min_internal_rate_hz=payload.get('minInternalRateHz'),
@@ -154,9 +167,13 @@ def _shutter_settings(payload, depths):
     if type(native) is not bool:
         raise ProjectError('PIV Shutter must be checked or unchecked.')
 
-    fixed = native and payload.get('fixedExposures', False)
-    if type(fixed) is not bool:
-        raise ProjectError('Fixed Exposures must be checked or unchecked.')
+    if native:
+        fixed = payload.get('fixedExposures', False)
+        if type(fixed) is not bool:
+            msg = 'Fixed Exposures must be checked or unchecked.'
+            raise ProjectError(msg)
+    else:
+        fixed = False
 
     table = payload.get('timingByDepth')
     if not depths or not isinstance(table, dict) or set(table) != set(depths):
@@ -174,24 +191,30 @@ def _shutter_settings(payload, depths):
         object_fields(row, fields, fields)
         _check_numbers(row, fields)
         for key in fields:
-            if row[key] is None or (key != 'minInterframeUs' and row[key] == 0):
+            value = row[key]
+            if value is None or (key != 'minInterframeUs' and value == 0):
                 raise ProjectError(f'Enter a valid {key} for {depth}.')
         timings[depth] = dict(row)
 
-    exposure = None
+    piv_exposure = None
     if native and not fixed:
         exposure = payload.get('pivExposure')
         bounds = ('minExposureUs', 'maxExposureUs', 'defaultExposureUs')
         object_fields(exposure, bounds, bounds)
         for key in ('minExposureUs', 'maxExposureUs'):
             camera_exposure(exposure[key], f'PIV {key}')
-        camera_exposure(exposure['defaultExposureUs'], 'PIV default', exposure)
+        camera_exposure(
+            exposure['defaultExposureUs'],
+            'PIV default',
+            exposure,
+        )
+        piv_exposure = dict(exposure)
 
     return {
         'timing_by_depth': timings,
         'piv_shutter': native,
         'fixed_exposures': fixed,
-        'piv_exposure': dict(exposure) if exposure is not None else None,
+        'piv_exposure': piv_exposure,
     }
 
 
@@ -199,6 +222,8 @@ def _camera_profile(payload, identifier, name, adapter):
     fields = (
         'name',
         'adapter',
+        'resolutionX',
+        'resolutionY',
         'triggerInput',
         'triggerTtlWidthUs',
         'bitDepths',
@@ -209,17 +234,35 @@ def _camera_profile(payload, identifier, name, adapter):
         'minGainDb',
         'maxGainDb',
         'sensorBinning',
-        *CAMERA_VALUES,
+        *_CAMERA_VALUES,
     )
-    required = ('adapter', 'bitDepths', 'timingByDepth')
+    required = (
+        'adapter',
+        'resolutionX',
+        'resolutionY',
+        'bitDepths',
+        'timingByDepth',
+    )
     object_fields(payload, fields, required)
-    _check_numbers(payload, CAMERA_VALUES)
+
+    dimensions = (
+        ('resolutionX', 'Resolution X'),
+        ('resolutionY', 'Resolution Y'),
+    )
+    for key, label in dimensions:
+        size = payload[key]
+        if type(size) is not int or size < 1:
+            msg = f'{label} must be a positive whole number of pixels.'
+            raise ProjectError(msg)
+
+    _check_numbers(payload, _CAMERA_VALUES)
     _check_limits(payload, 'minExposureUs', 'maxExposureUs')
 
     for key in ('minExposureUs', 'maxExposureUs'):
         limit = payload.get(key)
         if limit is not None and (type(limit) is not int or limit < 1):
-            raise ProjectError(f'{key} must be positive whole µs or blank.')
+            msg = f'{key} must be positive whole µs or blank.'
+            raise ProjectError(msg)
 
     default = camera_exposure(
         payload.get('defaultExposureUs', DEFAULT_EXPOSURE_US),
@@ -232,15 +275,19 @@ def _camera_profile(payload, identifier, name, adapter):
     if 'triggerInput' in payload and (
         type(pin) is not int or not 0 <= pin <= 7
     ):
-        raise ProjectError('Choose a camera trigger input from 0 to 7.')
+        msg = 'Choose a camera trigger input from 0 to 7.'
+        raise ProjectError(msg)
 
+    shutter = _shutter_settings(payload, capabilities['bit_depths'])
     return CameraProfile(
         id=identifier,
         name=name,
         adapter=adapter,
+        resolution_x=payload['resolutionX'],
+        resolution_y=payload['resolutionY'],
         trigger_input=pin,
         **capabilities,
-        **_shutter_settings(payload, capabilities['bit_depths']),
+        **shutter,
         trigger_delay_us=payload.get('triggerDelayUs'),
         trigger_jitter_us=payload.get('triggerJitterUs'),
         exposure_jitter_us=payload.get('exposureJitterUs'),
@@ -252,12 +299,13 @@ def _camera_profile(payload, identifier, name, adapter):
 
 
 def _oscillator(payload):
-    object_fields(payload, OSCILLATOR_VALUES)
-    _check_numbers(payload, OSCILLATOR_VALUES)
+    object_fields(payload, _OSCILLATOR_VALUES)
+    _check_numbers(payload, _OSCILLATOR_VALUES)
+    delay = payload.get('qSwitchToLightDelayUs') or 0
     return OscillatorTiming(
         flashlamp_width_us=payload.get('flashlampWidthUs'),
         q_switch_width_us=payload.get('qSwitchWidthUs'),
-        q_switch_to_light_delay_us=payload.get('qSwitchToLightDelayUs') or 0,
+        q_switch_to_light_delay_us=delay,
         full_power_delay_us=payload.get('fullPowerDelayUs'),
         low_power_delay_us=payload.get('lowPowerDelayUs'),
     )
@@ -266,11 +314,14 @@ def _oscillator(payload):
 def _laser_profile(payload, identifier, name):
     kind = payload.get('kind')
     if kind == 'flashlamp':
-        numbers = (*LASER_COMMON, 'fundamentalFrequencyHz')
+        numbers = (*_LASER_COMMON, 'fundamentalFrequencyHz')
         fields = ('name', 'kind', *numbers, 'oscillators')
     elif kind == 'diode':
         numbers = (
-            *LASER_COMMON, 'minDurationUs', 'maxDurationUs', 'maxFrequencyHz',
+            *_LASER_COMMON,
+            'minDurationUs',
+            'maxDurationUs',
+            'maxFrequencyHz',
         )
         fields = ('name', 'kind', *numbers)
     else:
@@ -286,6 +337,7 @@ def _laser_profile(payload, identifier, name):
             raise ProjectError('Set the timing for both oscillators.')
 
         _check_limits(payload, 'minFrequencyHz', 'fundamentalFrequencyHz')
+        oscillators = (_oscillator(timings[0]), _oscillator(timings[1]))
         return FlashlampLaserProfile(
             id=identifier,
             name=name,
@@ -293,7 +345,7 @@ def _laser_profile(payload, identifier, name):
             max_separation_us=payload.get('maxSeparationUs'),
             min_frequency_hz=payload.get('minFrequencyHz'),
             fundamental_frequency_hz=payload.get('fundamentalFrequencyHz'),
-            oscillators=(_oscillator(timings[0]), _oscillator(timings[1])),
+            oscillators=oscillators,
         )
 
     _check_limits(payload, 'minDurationUs', 'maxDurationUs')

@@ -1,8 +1,6 @@
 from .definitions import (
     PROFILE_CATEGORIES,
     PROFILE_TYPES,
-    check_profile_record,
-    validate_profile,
 )
 from .records import (
     CameraProfile,
@@ -12,6 +10,7 @@ from .records import (
     SynchronizerProfile,
 )
 
+
 __all__ = [
     'PROFILE_CATEGORIES',
     'PROFILE_TYPES',
@@ -20,6 +19,4 @@ __all__ = [
     'FlashlampLaserProfile',
     'OscillatorTiming',
     'SynchronizerProfile',
-    'check_profile_record',
-    'validate_profile',
 ]

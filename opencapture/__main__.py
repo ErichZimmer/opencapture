@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -13,28 +14,26 @@ from uuid import uuid4
 
 from filelock import Timeout
 
-from .acquisition.controller import AcquisitionController
-from .acquisition.hardware import HardwareDevices
-from .acquisition.simulated import SimulatedDevices
-from .adapters.cti import install_cti
-from .adapters.discovery import DISCOVERY_TIMEOUT
-from .adapters.registry import AdapterRegistry, selected_synchronizer
-from .app import create_app
-from .calibration.hardware import hardware_rig_factory
-from .calibration.rig import HardwareCaptureRig
-from .experiment import load_experiment
-from .host import capture_lock_path
-from .projects.folders import app_data_root
-from .projects.store import ROOT
-from .user_state import UserState
 from .validation import ProjectError
 
 
-def main(argv=None):
+__all__ = [
+    'main',
+]
+
+
+def _build_parser():
     parser = argparse.ArgumentParser(description='OpenCapture capture host')
     commands = parser.add_subparsers(dest='command', required=True)
-    serve = commands.add_parser('serve', help='open the local project workspace')
-    validate = commands.add_parser('validate', help='print a resolved experiment plan')
+
+    serve = commands.add_parser(
+        'serve',
+        help='open the local project workspace',
+    )
+    validate = commands.add_parser(
+        'validate',
+        help='print a resolved experiment plan',
+    )
     run = commands.add_parser('run', help='record a finite camera capture')
 
     run.add_argument(
@@ -50,8 +49,14 @@ def main(argv=None):
             help='authorized capture root',
         )
 
-    commands.add_parser('devices', help='list devices using identification queries')
-    cti = commands.add_parser('install-cti', help='import a local GenTL producer bundle')
+    commands.add_parser(
+        'devices',
+        help='list devices using identification queries',
+    )
+    cti = commands.add_parser(
+        'install-cti',
+        help='import a local GenTL producer bundle',
+    )
     cti.add_argument('vendor', metavar='VENDOR', help='vendor folder name')
     cti.add_argument(
         'files',
@@ -61,39 +66,90 @@ def main(argv=None):
     )
     _serve_options(serve)
 
+    return parser, serve
+
+
+def main(argv: Sequence[str] | None = None) -> int | None:
+    """
+    Run the OpenCapture command-line interface.
+
+    Dispatches ``serve``, ``validate``, ``run``, ``devices``, and
+    ``install-cti`` subcommands, defaulting to ``serve`` when invoked with no
+    arguments.
+
+    Parameters
+    ----------
+    argv : sequence of str or None, optional
+        Explicit argument list excluding the program name. Defaults to
+        ``sys.argv[1:]`` when ``None``.
+
+    Returns
+    -------
+    int or None
+        Process exit status for ``run`` (``0`` on success, ``1`` on abort or
+        failure), or ``None`` for other subcommands that succeed.
+
+    Raises
+    ------
+    SystemExit
+        Raised with exit code ``2`` on invalid arguments, ``OSError``,
+        ``ProjectError``, or lock timeout, and with exit code ``0`` for
+        ``--help``.
+    """
+    parser, serve = _build_parser()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments:
         arguments.insert(0, 'serve')
     args = parser.parse_args(arguments)
 
     try:
-        if args.command in ('validate', 'run'):
-            root = args.projects or os.environ.get('OPENCAPTURE_PROJECT_ROOT')
-           
-            if not root:
-                parser.error('Select a capture directory with --projects or OPENCAPTURE_PROJECT_ROOT.')
-            roots = {ROOT['id']: root}
-            plan = load_experiment(args.experiment, roots)
-            
-            if args.command == 'run':
-                return _run_capture(plan, roots, args.simulate)
-
-            print(json.dumps(plan.as_dict(), indent=2))
+        if args.command == 'validate':
+            _validate(parser, args)
+        elif args.command == 'run':
+            return _run(parser, args)
         elif args.command == 'devices':
-            return _discover_devices()
+            return _devices()
         elif args.command == 'install-cti':
-            state = UserState(app_data_root(), skip_cti_vendor=args.vendor)
-            folder = install_cti(state, args.vendor, args.files)
-            print(f'Installed GenTL bundle in {folder}')
+            _install_cti(args)
         else:
             _serve(serve, args)
     except (OSError, ProjectError, Timeout) as error:
         parser.error(str(error))
 
 
-def _run_capture(plan, roots, simulate):
-    devices = SimulatedDevices
-    if not simulate:
+def _resolve_plan(parser, args):
+    from .experiment import load_experiment
+    from .projects.store import ROOT
+
+    root = args.projects or os.environ.get('OPENCAPTURE_PROJECT_ROOT')
+    if not root:
+        msg = (
+            'Select a capture directory with --projects or '
+            'OPENCAPTURE_PROJECT_ROOT.'
+        )
+        parser.error(msg)
+
+    roots = {ROOT['id']: root}
+    return load_experiment(args.experiment, roots), roots
+
+
+def _validate(parser, args):
+    plan, _ = _resolve_plan(parser, args)
+    print(json.dumps(plan.as_dict(), indent=2))
+
+
+def _run(parser, args):
+    from .acquisition.controller import AcquisitionController
+
+    plan, roots = _resolve_plan(parser, args)
+    if args.simulate:
+        from .acquisition.simulated import SimulatedDevices
+
+        devices = SimulatedDevices
+    else:
+        from .acquisition.hardware import HardwareDevices
+        from .adapters.registry import selected_synchronizer
+
         sync = plan.as_dict()['synchronizer']
         adapter = selected_synchronizer(sync['profile']['adapter'])
         adapter.validate_selector(sync['device'])
@@ -102,7 +158,7 @@ def _run_capture(plan, roots, simulate):
     controller = AcquisitionController(
         roots,
         devices,
-        capture_source='simulated' if simulate else 'hardware',
+        capture_source='simulated' if args.simulate else 'hardware',
     )
     run_id = str(uuid4())
     print(f'Run {run_id}', flush=True)
@@ -123,12 +179,18 @@ def _run_capture(plan, roots, simulate):
 
             received = sum(camera.received for camera in snapshot.cameras)
             saved = sum(camera.saved for camera in snapshot.cameras)
-            progress = (snapshot.state, snapshot.completed_samples, received, saved)
-        
+            progress = (
+                snapshot.state,
+                snapshot.completed_samples,
+                received,
+                saved,
+            )
+
             if progress != previous:
                 count = f'{snapshot.completed_samples}/{snapshot.samples}'
                 print(
-                    f'{snapshot.state} {count} samples, {received} received, {saved} saved',
+                    f'{snapshot.state} {count} samples, '
+                    f'{received} received, {saved} saved',
                     flush=True,
                 )
                 previous = progress
@@ -154,28 +216,33 @@ def _run_capture(plan, roots, simulate):
             print(str(error), file=sys.stderr)
             snapshot = controller.snapshot(run_id)
 
-    print(f'Finalized {snapshot.outcome} {snapshot.completed_samples}/{snapshot.samples}')
-    
+    print(
+        f'Finalized {snapshot.outcome} '
+        f'{snapshot.completed_samples}/{snapshot.samples}'
+    )
+
     if snapshot.discarded_frames:
         print(f'Discarded {snapshot.discarded_frames} buffered frames.')
-    
+
     if snapshot.output_directory:
         print(f'Output directory: {snapshot.output_directory}')
-    
+
     for fault in snapshot.faults:
         print(fault, file=sys.stderr)
-    
+
     if snapshot.cleanup_required:
-        print(f'Last observed device status: {snapshot.device_status}', file=sys.stderr)
+        print(
+            f'Last observed device status: {snapshot.device_status}',
+            file=sys.stderr,
+        )
 
     saved = ready_to_save and not snapshot.review_pending
-    
     return 0 if snapshot.outcome == 'success' and saved else 1
 
 
 def _finish_cleanup(controller, snapshot):
-    # The stop intent has already been handled. Keep the owning process
-    # alive through retries, including while a disconnected Pico returns.
+    # The stop intent has already been handled. Keep the owning process alive
+    # through retries, including while a disconnected Pico returns.
     interrupt = None
     if current_thread() is main_thread():
         interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -185,34 +252,39 @@ def _finish_cleanup(controller, snapshot):
             try:
                 controller.retry_cleanup(snapshot.run_id)
             except ProjectError as error:
-                print(f'Cleanup pending for {snapshot.run_id}: {error}', file=sys.stderr)
+                print(
+                    f'Cleanup pending for {snapshot.run_id}: {error}',
+                    file=sys.stderr,
+                )
 
             snapshot = controller.snapshot(snapshot.run_id)
             if not (snapshot.cleanup_required or snapshot.report_pending):
                 return snapshot
 
-            if not (snapshot.cleanup_required or snapshot.frames_pending):
-                print('Final report publication remains pending.', file=sys.stderr)
+            if not snapshot.cleanup_required:
+                print(
+                    'Final report publication remains pending.',
+                    file=sys.stderr,
+                )
                 return snapshot
 
-            if snapshot.cleanup_required:
-                reason = 'Host reserved. Restore the device or storage connection.'
-            else:
-                reason = 'Dataset recovery pending. Restore the storage connection.'
-           
             print(
-                f'{reason} Cleanup will retry in two seconds.',
+                'Host reserved. Restore the device or storage connection. '
+                'Cleanup will retry in two seconds.',
                 file=sys.stderr,
                 flush=True,
             )
-            
             sleep(2)
     finally:
         if interrupt is not None:
             signal.signal(signal.SIGINT, interrupt)
 
 
-def _discover_devices():
+def _devices():
+    from .adapters.discovery import DISCOVERY_TIMEOUT
+    from .host import capture_lock_path
+    from .projects.folders import app_data_root
+
     state_root = app_data_root()
     lock = capture_lock_path(state_root=state_root)
     command = [
@@ -225,8 +297,8 @@ def _discover_devices():
         str(Path.cwd()),
     ]
 
-    # Use this installation for the worker. run() kills and reaps the
-    # scanner on timeout, including when a vendor ignores SIGTERM.
+    # Use this installation for the worker. run() kills and reaps the scanner
+    # on timeout, including when a vendor SDK ignores SIGTERM.
     try:
         result = subprocess.run(
             command,
@@ -236,17 +308,27 @@ def _discover_devices():
             timeout=DISCOVERY_TIMEOUT,
         )
     except subprocess.TimeoutExpired as error:
-        message = 'Device discovery timed out. The scanner was stopped.'
-        raise ProjectError(message) from error
+        msg = 'Device discovery timed out. The scanner was stopped.'
+        raise ProjectError(msg) from error
 
     if result.returncode:
-        message = result.stderr.strip() or (
+        msg = result.stderr.strip() or (
             f'Discovery scanner exited with code {result.returncode}.'
         )
-        raise ProjectError(message)
+        raise ProjectError(msg)
 
     sys.stderr.write(result.stderr)
     print(result.stdout, end='')
+
+
+def _install_cti(args):
+    from .adapters.cti import install_cti
+    from .projects.folders import app_data_root
+    from .user_state import UserState
+
+    state = UserState(app_data_root())
+    folder = install_cti(state, args.vendor, args.files)
+    print(f'Installed GenTL bundle in {folder}')
 
 
 def _serve_options(parser):
@@ -260,13 +342,21 @@ def _serve_options(parser):
         action='store_true',
         help='use simulated acquisition devices',
     )
-    parser.add_argument('--port', type=int, default=5000, help='loopback HTTP port (default 5000)')
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=5000,
+        help='loopback HTTP port (default 5000)',
+    )
 
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         '--calibration-hardware',
         metavar='WIRING.json',
-        help='use assigned cameras and a synchronizer with the supplied host wiring',
+        help=(
+            'use assigned cameras and a synchronizer '
+            'with the supplied host wiring'
+        ),
     )
     source.add_argument(
         '--calibration-adapters',
@@ -286,13 +376,32 @@ def _serve_options(parser):
     )
 
 
+def _build_adapter_rig(adapters, workspace):
+    from .calibration.rig import HardwareCaptureRig
+
+    camera_devices, synchronizer = adapters(workspace)
+    return HardwareCaptureRig(workspace, camera_devices, synchronizer)
+
+
 def _serve(parser, args):
     user_state = None
     registry = None
+    needs_state = (
+        args.calibration_hardware
+        or args.install_adapter
+        or args.verify_state
+    )
     try:
-        if args.calibration_hardware or args.install_adapter or args.verify_state:
-            state_root = Path.home() / '.opencapture'
-            user_state = UserState(state_root, initialize=not args.verify_state)
+        if needs_state:
+            from .adapters.registry import AdapterRegistry
+            from .projects.folders import app_data_root
+            from .user_state import UserState
+
+            state_root = app_data_root()
+            user_state = UserState(
+                state_root,
+                initialize=not args.verify_state,
+            )
             registry = AdapterRegistry(user_state)
 
         if args.install_adapter:
@@ -309,8 +418,13 @@ def _serve(parser, args):
 
     rig_factory = None
     if args.calibration_hardware:
+        from .calibration.hardware import hardware_rig_factory
+
         try:
-            rig_factory = hardware_rig_factory(args.calibration_hardware, registry)
+            rig_factory = hardware_rig_factory(
+                args.calibration_hardware,
+                registry,
+            )
         except (ValueError, OSError, ProjectError, Timeout) as error:
             parser.error(str(error))
     elif args.calibration_adapters:
@@ -320,12 +434,11 @@ def _serve(parser, args):
             if not callable(adapters):
                 raise ValueError('factory must be callable')
         except (ImportError, AttributeError, ValueError) as error:
-            message = f'Cannot load calibration adapters: {error}'
-            parser.error(message)
+            parser.error(f'Cannot load calibration adapters: {error}')
 
-        def rig_factory(workspace):
-            camera_devices, synchronizer = adapters(workspace)
-            return HardwareCaptureRig(workspace, camera_devices, synchronizer)
+        rig_factory = partial(_build_adapter_rig, adapters)
+
+    from .app import create_app
 
     try:
         app = create_app(

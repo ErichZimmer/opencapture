@@ -8,7 +8,7 @@
     </button>
     <div class="ws-menu-list" id="menu-{{ label | lower }}" role="menu" aria-label="{{ label }}" hidden>
         {% for key, title, hint in items %}
-        {% set checkbox = key in ('frame-label', 'continue-on-frame-fault', 'keep-incomplete-capture') %}
+        {% set checkbox = key in ('frame-label', 'autoscale-images', 'continue-on-frame-fault', 'keep-incomplete-capture') %}
         <button type="button" role="{{ 'menuitemcheckbox' if checkbox else 'menuitem' }}"
                 {% if checkbox %}aria-checked="false"{% endif %}
                 {% if hint %}aria-disabled="true"{% else %}data-command="{{ key }}"{% endif %}>
@@ -81,9 +81,10 @@
                 {{ menu('Devices', [('cameras','Assign Cameras…',''), ('synchronizer','Assign Synchronizers…',''), ('device-discovery','Discovery Details…','')]) }}
                 {{ menu('Profiles', [('camera-profiles','Camera Profiles…',''), ('sync-profiles','Synchronizer Profiles…',''), ('laser-profiles','Laser Profiles…','')]) }}
                 {{ menu('Adapters', [('manage-adapters','Manage Adapters…','')]) }}
-                {{ menu('Utilities', [('sharpness','Sharpness',''), ('timing','Visualize Timing','')]) }}
+                {{ menu('Utilities', [('timing','Visualize Timing','')]) }}
                 {{ menu('Preferences', [
                     ('frame-label', 'Show frame filename', ''),
+                    ('autoscale-images', 'Autoscale images', ''),
                     ('continue-on-frame-fault', 'Continue after frame count faults', ''),
                     ('keep-incomplete-capture', 'Keep images from incomplete captures', ''),
                     ('about', 'About OpenCapture…', '')
@@ -137,7 +138,7 @@
                 <div class="ws-camera-grid">
                     {{ number_field('spacing', 'Interframe time (µs)', acquisition_defaults.interframeUs, 1, 1000000, hint='Time between light pulse centers') }}
                     {{ number_field('energy', 'Pulse energy (%)', acquisition_defaults.pulseEnergyPercent, 0, 100) }}
-                    {{ number_field('diode-duration', 'Diode pulse duration (µs)', '', 0, '', 'any', 'Blank uses the profile default') }}
+                    {{ number_field('diode-duration', 'Diode pulse duration (µs)', acquisition_defaults.diodePulseDurationUs, 0, '', 'any') }}
                     {{ number_field('samples', 'Pair count', acquisition_defaults.sampleCount, 1, 1000000) }}
                 </div>
             </section>

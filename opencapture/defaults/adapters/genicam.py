@@ -1,16 +1,16 @@
-"""
-Capture monochrome images from an assigned, managed GenTL producer.
-"""
-
 import math
+import os
 import time
 from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from pathlib import Path
 from urllib.parse import unquote
 
 import numpy as np
 from genicam import genapi, gentl
+from harvesters.core import Callback, ParameterKey, ParameterSet
 from harvesters.util.pfnc import dict_by_ints
 from PIL import Image
 
@@ -21,16 +21,34 @@ from opencapture.adapters.camera import (
     StreamEvent,
     sensor_requested,
 )
-from opencapture.adapters.cti import camera_route, open_producer, producer_paths
+from opencapture.adapters.cti import (
+    camera_route,
+    open_producer,
+    producer_paths,
+)
 from opencapture.validation import ProjectError, gentl_identity
 
 
-MONO_DTYPES = {
+__all__ = [
+    'GenICamAdapter',
+    'GenTLStream',
+    'camera_adapter',
+]
+
+_MONO_DTYPES = {
     'Mono8': np.dtype('uint8'),
     'Mono10': np.dtype('uint16'),
     'Mono12': np.dtype('uint16'),
     'Mono16': np.dtype('uint16'),
 }
+
+
+class _IncompleteBuffer(Callback):
+    def __init__(self, events):
+        self._events = events
+
+    def emit(self, context):
+        self._events.append(StreamEvent.OVERFLOW)
 
 
 def _buffer_info(buffer, name, default=None):
@@ -40,39 +58,51 @@ def _buffer_info(buffer, name, default=None):
         return default
 
 
+def _resolve_mono_dtype(buffer, pixel_format):
+    format_name = dict_by_ints.get(pixel_format)
+    dtype = _MONO_DTYPES.get(format_name)
+    if dtype is None:
+        msg = f'Unsupported GenTL pixel format {pixel_format:#010x}.'
+        raise ValueError(msg)
+
+    if dtype.itemsize != 2:
+        return dtype
+
+    endian = _buffer_info(buffer, 'pixel_endianness')
+    if endian == gentl.PIXELENDIANNESS_IDS.PIXELENDIANNESS_BIG:
+        return dtype.newbyteorder('>')
+    if endian == gentl.PIXELENDIANNESS_IDS.PIXELENDIANNESS_LITTLE:
+        return dtype.newbyteorder('<')
+    if buffer.tl_type == 'U3V':
+        return dtype.newbyteorder('<')
+
+    msg = 'Producer did not identify the sample byte order.'
+    raise ValueError(msg)
+
+
 def _copy_image(buffer, output):
     pixel_format, width, height = output
     payload_type = buffer.payload_type
-    if payload_type not in (
+    valid_payloads = (
         gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE,
         gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_CHUNK_DATA,
-    ):
+    )
+    if payload_type not in valid_payloads:
         raise ValueError('Expected a GenTL image payload.')
+
     if (buffer.pixel_format, buffer.width, buffer.height) != output:
-        raise ValueError('Delivered format or size differs from the configured image.')
+        msg = 'Delivered format or size differs from the configured image.'
+        raise ValueError(msg)
 
-    format_name = dict_by_ints.get(pixel_format)
-    dtype = MONO_DTYPES.get(format_name)
-    if dtype is None:
-        raise ValueError(f'Unsupported GenTL pixel format {pixel_format:#010x}.')
-
+    dtype = _resolve_mono_dtype(buffer, pixel_format)
     itemsize = dtype.itemsize
-    if itemsize == 2:
-        endian = _buffer_info(buffer, 'pixel_endianness')
-        if endian == gentl.PIXELENDIANNESS_IDS.PIXELENDIANNESS_BIG:
-            dtype = dtype.newbyteorder('>')
-        elif endian == gentl.PIXELENDIANNESS_IDS.PIXELENDIANNESS_LITTLE:
-            dtype = dtype.newbyteorder('<')
-        elif buffer.tl_type == 'U3V':
-            dtype = dtype.newbyteorder('<')
-        else:
-            raise ValueError('Producer did not identify the sample byte order.')
-
     stride = width * itemsize + _buffer_info(buffer, 'padding_x', 0)
     filled = buffer.size_filled
     offset = _buffer_info(buffer, 'image_offset')
     if offset is None:
-        plain_image = payload_type == gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE
+        plain_image = (
+            payload_type == gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE
+        )
         if not plain_image or height * stride != filled:
             raise ValueError('Producer did not identify the image offset.')
         offset = 0
@@ -91,25 +121,86 @@ def _copy_image(buffer, output):
     return view.astype(dtype.newbyteorder('='), order='C', copy=True)
 
 
-class GenICamAdapter(CameraAdapter):
-    producer_paths = staticmethod(producer_paths)
+def _deduplicate_paths(paths):
+    seen = set()
+    unique = []
+    for raw_path in paths:
+        resolved = Path(raw_path).resolve()
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            unique.append(resolved)
 
-    def __init__(self, state=None):
+    return unique
+
+
+def _gentl64_producers():
+    raw = os.environ.get('GENICAM_GENTL64_PATH', '')
+    entries = [
+        part.strip().strip('"')
+        for part in raw.split(os.pathsep)
+        if part.strip().strip('"')
+    ]
+
+    discovered = []
+    for entry in entries:
+        path = Path(entry).expanduser()
+        if path.is_file() and path.suffix.lower() == '.cti':
+            discovered.append(path)
+        elif path.is_dir():
+            for candidate in path.glob('*.cti'):
+                if candidate.is_file():
+                    discovered.append(candidate)
+
+    unique = _deduplicate_paths(discovered)
+    unique.sort(key=lambda path: (path.name.casefold(), str(path)))
+    return unique
+
+
+def _frame_id_skipped(last_id, frame_id, buffer):
+    if frame_id is None or last_id is None:
+        return False
+    if frame_id == last_id + 1:
+        return False
+
+    # GigE Vision 16-bit block IDs wrap from 65535 back to 1 (0 is reserved).
+    if last_id == 65535 and frame_id == 1 and buffer.tl_type == 'GEV':
+        return False
+    return True
+
+
+class GenICamAdapter(CameraAdapter):
+    @classmethod
+    def discover_producers(cls) -> list[Path]:
+        return _gentl64_producers()
+
+    @classmethod
+    def producer_paths(cls, state=None) -> list[Path]:
+        combined = (*producer_paths(state), *cls.discover_producers())
+        return _deduplicate_paths(combined)
+
+    def __init__(self, state=None) -> None:
         self.state = state
         self.resources = ExitStack()
         self.acquirer = None
         self.nodes = None
         self.undo = []
+        self.serial = None
         self.route = None
 
     @classmethod
-    def from_state(cls, state):
+    def from_state(cls, state=None) -> 'GenICamAdapter':
         return cls(state)
 
     @classmethod
-    def scan(cls, producers=None):
+    def scan(
+        cls,
+        producers: Sequence[Path] | None = None,
+    ) -> tuple[list[dict], list[str]]:
         from opencapture.adapters.discovery import scan_genicam
 
+        if producers is None:
+            producers = cls.producer_paths()
         return scan_genicam(producers)
 
     def _resolve(self, assignment, paths):
@@ -118,59 +209,71 @@ class GenICamAdapter(CameraAdapter):
         if identifier is not None:
             identity = gentl_identity(identifier)
             if identity is None or identity[1] != serial:
-                raise ProjectError('The GenTL ID conflicts with the saved camera identity.')
+                msg = (
+                    'The GenTL ID conflicts with the saved camera identity.'
+                )
+                raise ProjectError(msg)
             return identifier
 
         records, issues = self.scan(paths)
         matches = [row['id'] for row in records if row['serial'] == serial]
         if len(matches) != 1:
-            name = identifier or serial
             problem = 'ambiguous' if matches else 'unavailable'
-            raise ProjectError(' '.join([f'Camera {name} is {problem}.', *issues]))
+            msg = ' '.join([f'Camera {serial} is {problem}.', *issues])
+            raise ProjectError(msg)
         return matches[0]
 
     def _attach(self, paths, serial):
-        from harvesters.core import ParameterKey, ParameterSet
-
         parts = self.route.split(':')
         bundle, filename, _, device_id = map(unquote, parts[1:5])
-        path = next(
-            (p for p in paths if (p.parent.name, p.name) == (bundle, filename)),
-            None,
-        )
+        path = None
+        for candidate in paths:
+            if (candidate.parent.name, candidate.name) == (bundle, filename):
+                path = candidate
+                break
+
         if path is None:
-            raise ProjectError(f'Managed producer {bundle}/{filename} is unavailable.')
+            msg = f'Managed producer {bundle}/{filename} is unavailable.'
+            raise ProjectError(msg)
 
         with ExitStack() as resources:
             producer = resources.enter_context(open_producer(path))
             matches = [
-                info for info in producer.device_info_list
-                if info.id_ == device_id and camera_route(path, info) == self.route
+                info
+                for info in producer.device_info_list
+                if (
+                    info.id_ == device_id
+                    and camera_route(path, info) == self.route
+                )
             ]
             if len(matches) != 1:
                 problem = 'ambiguous' if matches else 'unavailable'
-                raise ProjectError(f'Camera {serial} on {filename} is {problem}.')
+                msg = f'Camera {serial} on {filename} is {problem}.'
+                raise ProjectError(msg)
 
-            config = ParameterSet({
-                ParameterKey.ENABLE_EVENT_MONITOR: True,
-                ParameterKey.TIMEOUT_PERIOD_ON_UPDATE_EVENT_DATA_CALL: 1,
-            })
+            config = ParameterSet(
+                {
+                    ParameterKey.ENABLE_EVENT_MONITOR: True,
+                    ParameterKey.TIMEOUT_PERIOD_ON_UPDATE_EVENT_DATA_CALL: 1,
+                }
+            )
             self.acquirer = producer.create(matches[0], config=config)
             self.resources = resources.pop_all()
 
         self.nodes = self.acquirer.remote_device.node_map
 
-    def connect(self, assignment):
+    def connect(self, assignment: dict) -> None:
         paths = self.producer_paths(self.state)
         self.serial = assignment['serial']
         self.route = self._resolve(assignment, paths)
         self._attach(paths, self.serial)
 
-        for name, value in (
+        defaults = (
             ('AcquisitionMode', 'Continuous'),
             ('ExposureAuto', 'Off'),
             ('ExposureMode', 'Timed'),
-        ):
+        )
+        for name, value in defaults:
             if self.optional(name) is not None:
                 self.set_feature(name, value)
 
@@ -183,38 +286,49 @@ class GenICamAdapter(CameraAdapter):
         elif self.optional('TriggerMode') is not None:
             self.set_feature('TriggerMode', 'Off')
 
-    def optional(self, name):
+    def optional(self, name: str):
         node = getattr(self.nodes, name, None)
-        return node if node is not None and genapi.is_available(node) else None
+        if node is not None and genapi.is_available(node):
+            return node
+        return None
 
-    def set_feature(self, name, value, *, tolerance=0):
+    def set_feature(self, name: str, value, *, tolerance: float = 0):
         node = self.optional(name)
         if node is None:
-            raise ValueError(f'{self.serial}: {name} is unavailable.')
+            msg = f'{self.serial}: {name} is unavailable.'
+            raise ValueError(msg)
+
         previous = node.value
         if previous != value:
             # Record every selector transition to restore banked features
             # and dependent ROI limits in reverse configuration order.
             self.undo.append((name, previous))
             node.value = value
+
         actual = node.value
-        if actual != value and not (
-            tolerance and math.isclose(actual, value, abs_tol=tolerance)
-        ):
-            raise ValueError(f'{name}={value!r} read back {actual!r}.')
+        within_tolerance = tolerance and math.isclose(
+            actual,
+            value,
+            abs_tol=tolerance,
+        )
+        if actual != value and not within_tolerance:
+            msg = f'{name}={value!r} read back {actual!r}.'
+            raise ValueError(msg)
+
         return actual
 
-    def restore(self, checkpoint):
+    def restore(self, checkpoint: int) -> None:
         while len(self.undo) > checkpoint:
             name, value = self.undo[-1]
             node = getattr(self.nodes, name)
             if node.value != value:
                 node.value = value
             if node.value != value:
-                raise RuntimeError(f'Could not restore {name}={value!r}.')
+                msg = f'Could not restore {name}={value!r}.'
+                raise RuntimeError(msg)
             self.undo.pop()
 
-    def close(self):
+    def close(self) -> None:
         try:
             if self.undo and self.acquirer is None:
                 self._attach(self.producer_paths(self.state), self.serial)
@@ -224,23 +338,27 @@ class GenICamAdapter(CameraAdapter):
         finally:
             if self.acquirer is not None:
                 self.acquirer.destroy()
-                self.acquirer = self.nodes = None
+                self.acquirer = None
+                self.nodes = None
             self.resources.close()
 
     def _check_bit_depth(self, pixel_format):
-        if pixel_format not in MONO_DTYPES:
-            raise ValueError(f'Unsupported monochrome format {pixel_format}.')
+        if pixel_format not in _MONO_DTYPES:
+            msg = f'Unsupported monochrome format {pixel_format}.'
+            raise ValueError(msg)
         self.set_feature('PixelFormat', pixel_format)
 
     def _check_gain(self, gain_db):
         if self.optional('GainAuto') is not None:
             self.set_feature('GainAuto', 'Off')
+
         gain = self.optional('Gain')
         if gain is None:
             return super()._check_gain(gain_db)
 
         if not gain.min <= gain_db <= gain.max:
-            raise ValueError(f'Gain {gain_db} dB outside {gain.min} to {gain.max} dB.')
+            msg = f'Gain {gain_db} dB outside {gain.min} to {gain.max} dB.'
+            raise ValueError(msg)
 
         step = gain.inc if gain.has_inc() else 0.1
         self.set_feature('Gain', gain_db, tolerance=step / 2 + 1e-6)
@@ -253,19 +371,22 @@ class GenICamAdapter(CameraAdapter):
 
         for axis in ('BinningHorizontal', 'BinningVertical'):
             self.set_feature(axis, 2)
-            if self.optional(axis + 'Mode') is not None:
-                self.set_feature(axis + 'Mode', 'Sum')
+            mode_name = axis + 'Mode'
+            if self.optional(mode_name) is not None:
+                self.set_feature(mode_name, 'Sum')
 
     def _verify_binning(self):
         if self.nodes.BinningSelector.value != 'Sensor':
             raise ValueError('Camera changed the selected binning stage.')
+
         for axis in ('BinningHorizontal', 'BinningVertical'):
             mode = self.optional(axis + 'Mode')
             sum_mode = mode is None or mode.value == 'Sum'
             if getattr(self.nodes, axis).value != 2 or not sum_mode:
-                raise ValueError(f'{axis} did not retain 2× Sensor Sum.')
+                msg = f'{axis} did not retain 2× Sensor Sum.'
+                raise ValueError(msg)
 
-    def _check_resolution(self):
+    def _check_resolution(self) -> tuple[int, int]:
         for name in ('OffsetX', 'OffsetY'):
             if self.optional(name) is not None:
                 self.set_feature(name, 0)
@@ -273,15 +394,19 @@ class GenICamAdapter(CameraAdapter):
 
     def _check_roi(self, roi, resolution):
         width, height = resolution
-        x = y = 0
+        x = 0
+        y = 0
         if roi is not None:
-            x, y = roi['xStart'], roi['yStart']
-            width, height = roi['xEnd'] - x, roi['yEnd'] - y
+            x = roi['xStart']
+            y = roi['yStart']
+            width = roi['xEnd'] - x
+            height = roi['yEnd'] - y
 
         settings = {'Width': width, 'Height': height}
         for name, value in (('OffsetX', x), ('OffsetY', y)):
             if value or self.optional(name) is not None:
                 settings[name] = value
+
         for name, value in settings.items():
             self.set_feature(name, value)
         for name, value in settings.items():
@@ -289,34 +414,35 @@ class GenICamAdapter(CameraAdapter):
                 raise ValueError(f'{name} did not retain {value}.')
 
     @property
-    def exposure_us(self):
+    def exposure_us(self) -> float:
         return self.nodes.ExposureTime.value
 
     @property
-    def exposure_limits(self):
+    def exposure_limits(self) -> tuple[float, float]:
         exposure = self.nodes.ExposureTime
         return exposure.min, exposure.max
 
     @property
-    def pixel_format(self):
+    def pixel_format(self) -> str:
         return self.nodes.PixelFormat.value
 
-    def set_exposure(self, exposure_us):
+    def set_exposure(self, exposure_us: float) -> None:
         self.set_feature('ExposureTime', exposure_us)
 
-    def output(self):
+    def output(self) -> tuple[int, int, int]:
         return (
             self.nodes.PixelFormat.get_int_value(),
             self.nodes.Width.value,
             self.nodes.Height.value,
         )
 
-    def start(self):
+    def start(self) -> None:
         if len(self.acquirer.data_streams) != 1:
-            raise ValueError('Expected one GenTL image stream per camera.')
+            msg = 'Expected one GenTL image stream per camera.'
+            raise ValueError(msg)
         self.acquirer.start()
 
-    def preview(self):
+    def preview(self) -> Image.Image:
         checkpoint = len(self.undo)
         try:
             self.set_feature('TriggerMode', 'Off')
@@ -325,14 +451,18 @@ class GenICamAdapter(CameraAdapter):
             output = self.output()
             self.start()
             self.nodes.TriggerSoftware.execute()
+
             timeout = 1 + self.exposure_us / 1_000_000
             buffer = self.acquirer.try_fetch(timeout=timeout, is_raw=True)
             if buffer is None:
-                raise TimeoutError(f'{self.serial}: software trigger timed out.')
+                msg = f'{self.serial}: software trigger timed out.'
+                raise TimeoutError(msg)
+
             try:
                 pixels = _copy_image(buffer, output)
             finally:
                 buffer.parent.queue_buffer(buffer)
+
             image = Image.fromarray(pixels)
             image.info['sensorBits'] = int(self.pixel_format[4:])
             return image
@@ -340,14 +470,25 @@ class GenICamAdapter(CameraAdapter):
             self.acquirer.stop()
             self.restore(checkpoint)
 
-    def create_stream(self, assignment, roles, cancelled=None):
+    def create_stream(
+        self,
+        assignment: dict,
+        roles,
+        cancelled=None,
+    ) -> 'GenTLStream':
         return GenTLStream(self, assignment, roles, cancelled)
 
 
 class GenTLStream:
     requires_complete_sequence = True
 
-    def __init__(self, adapter, assignment, roles, cancelled=None):
+    def __init__(
+        self,
+        adapter: GenICamAdapter,
+        assignment: dict,
+        roles,
+        cancelled=None,
+    ) -> None:
         sensor_requested(assignment)
         self.adapter = adapter
         self.assignment = assignment
@@ -369,6 +510,8 @@ class GenTLStream:
         self.finish_deadline = None
         self.cutoff = False
         self.input_edges = None
+        self.output = None
+        self.check_ready = False
         self.started = False
 
     def _set(self, name, value):
@@ -383,12 +526,15 @@ class GenTLStream:
 
         checkpoint = len(adapter.undo)
         self._set('CounterSelector', 'Counter1')
+
         source_node = adapter.optional('CounterEventSource')
         sources = source_node.symbolics if source_node is not None else ()
         source = line if line in sources else 'FrameStart'
-        if source not in sources or adapter.optional('ChunkModeActive') is None:
+        chunk_active = adapter.optional('ChunkModeActive')
+        if source not in sources or chunk_active is None:
             adapter.restore(checkpoint)
             return
+
         self._set('ChunkModeActive', True)
         chunks = adapter.optional('ChunkSelector')
         if chunks is None or 'CounterValue' not in chunks.symbolics:
@@ -397,7 +543,11 @@ class GenTLStream:
 
         self._set('CounterEventSource', source)
         if source == line:
-            required = ('CounterEventActivation', 'CounterValue', 'CounterStatus')
+            required = (
+                'CounterEventActivation',
+                'CounterValue',
+                'CounterStatus',
+            )
             if all(adapter.optional(name) is not None for name in required):
                 self._set('CounterEventActivation', activation)
             elif 'FrameStart' in sources:
@@ -406,10 +556,12 @@ class GenTLStream:
             else:
                 adapter.restore(checkpoint)
                 return
+
         self._set('ChunkSelector', 'CounterValue')
         if adapter.optional('ChunkEnable') is None:
             adapter.restore(checkpoint)
             return
+
         self._set('ChunkEnable', True)
         self.counter_source = source
 
@@ -417,18 +569,16 @@ class GenTLStream:
         self.events.append(StreamEvent.OVERTRIGGER)
 
     def _configure_events(self):
-        from harvesters.core import Callback
-
         acquirer = self.adapter.acquirer
-        events = self.events
-
-        class IncompleteBuffer(Callback):
-            def emit(self, context):
-                events.append(StreamEvent.OVERFLOW)
-
-        acquirer.add_callback(acquirer.Events.INCOMPLETE_BUFFER, IncompleteBuffer())
+        acquirer.add_callback(
+            acquirer.Events.INCOMPLETE_BUFFER,
+            _IncompleteBuffer(self.events),
+        )
         selector = self.adapter.optional('EventSelector')
-        if selector is None or 'FrameStartOvertrigger' not in selector.symbolics:
+        if (
+            selector is None
+            or 'FrameStartOvertrigger' not in selector.symbolics
+        ):
             return
 
         # Harvester 1.4.3 exposes remote registration status only through
@@ -441,6 +591,7 @@ class GenTLStream:
         self._set('EventSelector', 'FrameStartOvertrigger')
         if self.adapter.optional('EventNotification') is None:
             return
+
         self.event_token = remote.register_node_callback(
             node_name='EventFrameStartOvertriggerData',
             callback=self._on_overtrigger,
@@ -449,7 +600,7 @@ class GenTLStream:
             self._set('EventNotification', 'On')
             self.diagnostics['overtrigger_supported'] = True
 
-    def arm(self):
+    def arm(self) -> None:
         adapter = self.adapter
         if self.owns_session:
             adapter.connect(self.assignment)
@@ -463,20 +614,25 @@ class GenTLStream:
         activation = 'RisingEdge' if rising else 'FallingEdge'
         if self.assignment.get('shutter_mode') != 'piv_fixed':
             self._set('ExposureTime', self.assignment['exposure_us'])
+
         self._set('TriggerMode', 'Off')
         self._set('TriggerSource', line)
         self._set('TriggerActivation', activation)
         self._configure_counter(line, activation)
         self._configure_events()
-        if len(self.roles) > 1 and not (
-            self.identifies_trigger_edges
-            or (self.counter_source and self.diagnostics['overtrigger_supported'])
-        ):
-            raise ValueError(f'{self.serial}: cannot identify A/B trigger order.')
+
+        has_pair_identity = self.identifies_trigger_edges or (
+            self.counter_source and self.diagnostics['overtrigger_supported']
+        )
+        if len(self.roles) > 1 and not has_pair_identity:
+            msg = f'{self.serial}: cannot identify A/B trigger order.'
+            raise ValueError(msg)
 
         self._set('TriggerMode', 'On')
         status = adapter.optional('AcquisitionStatusSelector')
-        self.check_ready = status is not None and 'FrameTriggerWait' in status.symbolics
+        self.check_ready = (
+            status is not None and 'FrameTriggerWait' in status.symbolics
+        )
         if self.check_ready:
             self._set('AcquisitionStatusSelector', 'FrameTriggerWait')
         self.output = adapter.output()
@@ -489,48 +645,59 @@ class GenTLStream:
             if adapter.nodes.CounterStatus.value == 'CounterActive':
                 self.baseline = int(adapter.nodes.CounterValue.value)
             elif len(self.roles) > 1:
-                raise RuntimeError(f'{self.serial}: input counter is inactive.')
+                msg = f'{self.serial}: input counter is inactive.'
+                raise RuntimeError(msg)
             else:
                 self.counter_source = None
 
         self.verify_ready()
 
-    def verify_ready(self):
+    def verify_ready(self) -> None:
         adapter = self.adapter
         if not adapter.acquirer.is_armed():
-            raise RuntimeError(f'{self.serial}: acquisition is not armed.')
+            msg = f'{self.serial}: acquisition is not armed.'
+            raise RuntimeError(msg)
+
         if self.check_ready:
             deadline = time.monotonic() + 1.5
             while not adapter.nodes.AcquisitionStatus.value:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f'{self.serial}: FrameTriggerWait timed out.')
+                    msg = f'{self.serial}: FrameTriggerWait timed out.'
+                    raise TimeoutError(msg)
                 time.sleep(0.001)
 
         buffer = adapter.acquirer.try_fetch(timeout=0.001, is_raw=True)
         if buffer is not None:
             buffer.parent.queue_buffer(buffer)
         if buffer is not None or self.events or self.counted_input_edges():
-            raise RuntimeError(f'{self.serial}: camera activity before capture start.')
+            msg = f'{self.serial}: camera activity before capture start.'
+            raise RuntimeError(msg)
 
-    def frame_size_bytes(self):
+    def frame_size_bytes(self) -> int:
         _, width, height = self.output
-        return width * height * (1 if self.assignment['pixel_format'] == 'Mono8' else 2)
+        bytes_per_pixel = (
+            1 if self.assignment['pixel_format'] == 'Mono8' else 2
+        )
+        return width * height * bytes_per_pixel
 
     @property
-    def identifies_trigger_edges(self):
+    def identifies_trigger_edges(self) -> bool:
         return self.counter_source == self.assignment['trigger_input']
 
-    def counted_input_edges(self):
+    def counted_input_edges(self) -> int | None:
         if self.identifies_trigger_edges and self.baseline is not None:
             return int(self.adapter.nodes.CounterValue.value) - self.baseline
         return None
 
-    def read_event(self):
+    def read_event(self) -> StreamEvent | None:
         return self.events.popleft() if self.events else None
 
     def begin_read(self):
         if self.reader is None:
-            self.reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix=self.slot)
+            self.reader = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=self.slot,
+            )
         return self.reader.submit(self.read)
 
     def _chunk_count(self):
@@ -538,7 +705,8 @@ class GenTLStream:
         selector = self.adapter.optional('ChunkCounterSelector')
         if selector is None:
             if self.identifies_trigger_edges:
-                raise ValueError('Cannot select Counter1 for input-edge chunks.')
+                msg = 'Cannot select Counter1 for input-edge chunks.'
+                raise ValueError(msg)
             return int(nodes.ChunkCounterValue.value)
 
         previous = selector.value
@@ -558,6 +726,7 @@ class GenTLStream:
         frame_id = _buffer_info(buffer, 'frame_id')
         timestamp = _buffer_info(buffer, 'timestamp')
         edge = self.last_edge + 1
+
         if self.counter_source:
             try:
                 count = self._chunk_count()
@@ -572,15 +741,9 @@ class GenTLStream:
         if edge != self.last_edge + 1:
             self.intact = False
             gap = self.identifies_trigger_edges and edge > self.last_edge + 1
-            self.events.append(StreamEvent.INPUT_GAP if gap else StreamEvent.OVERFLOW)
-        elif (
-            frame_id is not None and self.last_id is not None
-            and frame_id != self.last_id + 1
-            and not (
-                self.last_id == 65535 and frame_id == 1
-                and buffer.tl_type == 'GEV'
-            )
-        ):
+            event = StreamEvent.INPUT_GAP if gap else StreamEvent.OVERFLOW
+            self.events.append(event)
+        elif _frame_id_skipped(self.last_id, frame_id, buffer):
             self.intact = False
             self.events.append(StreamEvent.OVERFLOW)
 
@@ -590,9 +753,15 @@ class GenTLStream:
             return Frame(None, None, pixels, frame_id, timestamp)
 
         sample, phase = divmod(edge - 1, len(self.roles))
-        return Frame(sample + 1, self.roles[phase], pixels, frame_id, timestamp)
+        return Frame(
+            sample + 1,
+            self.roles[phase],
+            pixels,
+            frame_id,
+            timestamp,
+        )
 
-    def read(self):
+    def read(self) -> Frame | StreamEvent | None:
         if not self.started:
             return StreamEvent.DRAINED
 
@@ -607,12 +776,17 @@ class GenTLStream:
             return None
         if not self.cutoff:
             self._observe_input_edges()
-        missing = self.input_edges is not None and self.input_edges > self.last_edge
+
+        missing = (
+            self.input_edges is not None
+            and self.input_edges > self.last_edge
+        )
         if self.input_edges is None or missing:
             if time.monotonic() < self.finish_deadline:
                 return None
             if missing:
                 self.events.append(StreamEvent.INPUT_GAP)
+
         return StreamEvent.DRAINED
 
     def _observe_input_edges(self):
@@ -622,7 +796,7 @@ class GenTLStream:
                 self.events.append(StreamEvent.OVERFLOW)
             self.input_edges = max(self.input_edges or 0, observed)
 
-    def stop_accepting_triggers(self):
+    def stop_accepting_triggers(self) -> None:
         if self.started and not self.cutoff:
             # Leave transport buffers queued until the controller drains them.
             try:
@@ -631,16 +805,17 @@ class GenTLStream:
                 self.adapter.nodes.AcquisitionStop.execute()
             self.cutoff = True
 
-    def finish_by(self, deadline):
+    def finish_by(self, deadline: float) -> None:
         self.finish_deadline = deadline
 
-    def finish(self):
+    def finish(self) -> None:
         self.finish_by(time.monotonic() + DEFAULT_DRAIN_TIMEOUT)
 
-    def close(self):
+    def close(self) -> None:
         if self.reader is not None:
             self.reader.shutdown()
             self.reader = None
+
         acquirer = self.adapter.acquirer
         if acquirer is None:
             self.adapter.close()
@@ -651,7 +826,9 @@ class GenTLStream:
             self.started = False
             acquirer.remove_callback(acquirer.Events.INCOMPLETE_BUFFER)
             if self.event_token is not None:
-                acquirer.remote_device.deregister_node_callback(self.event_token)
+                acquirer.remote_device.deregister_node_callback(
+                    self.event_token
+                )
                 self.event_token = None
             if self.checkpoint is not None:
                 self.adapter.restore(self.checkpoint)

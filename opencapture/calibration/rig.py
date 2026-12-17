@@ -1,6 +1,6 @@
 import math
-import time
 from collections import deque
+from time import monotonic
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -14,17 +14,26 @@ from ..validation import (
 )
 
 
+__all__ = [
+    'FixtureRig',
+    'HardwareCaptureRig',
+    'SynchronizationLost',
+    'camera_records',
+    'project_exposures',
+]
+
+
 class SynchronizationLost(Exception):
-    # Each trigger requires one verified frame from every camera.
     pass
 
 
-def project_exposures(workspace):
+def project_exposures(workspace: dict) -> dict:
     profiles = {
         row['id']: row for row in workspace['opensync']['cameraProfiles']
     }
     files = workspace['cameraFiles']
     exposures = {}
+
     for camera in workspace['project']['cameras']:
         slot = camera['slot']
         profile = profiles[camera['profileId']]
@@ -38,98 +47,138 @@ def project_exposures(workspace):
     return exposures
 
 
+def camera_records(workspace: dict) -> list[dict]:
+    devices = {
+        device['id']: device
+        for device in workspace['opensync']['cameraDevices']
+    }
+    records = []
+
+    for assignment in workspace['project']['cameras']:
+        device_id = assignment['deviceId']
+        records.append({
+            'deviceId': device_id,
+            'slot': assignment['slot'],
+            'serial': devices[device_id]['serial'],
+        })
+
+    return records
+
+
+def _fixture_output(slot, record, profile):
+    output = saved_camera_output(record)
+    check_camera_output(slot, output, profile)
+
+    bits = int(output['bitDepth'][4:])
+    factor = 2 if output['sensorBinning'] else 1
+    width, height = 640 // factor, 384 // factor
+    roi = record.get('roi') or {
+        'xStart': 0,
+        'yStart': 0,
+        'xEnd': width,
+        'yEnd': height,
+    }
+    if roi['xEnd'] > width:
+        raise ProjectError(f'{slot}: X end exceeds {width}.')
+    if roi['yEnd'] > height:
+        raise ProjectError(f'{slot}: Y end exceeds {height}.')
+
+    gain_db = max(-120, min(120, output['gainDb']))
+    return roi, bits, factor, gain_db
+
+
+def _project_target(x, y, dx, dy, factor):
+    projected_x = 78 + x * (1 - y * 0.00024) + y * 0.12 + dx
+    projected_y = 36 + y - x * 0.032 + dy
+    return projected_x / factor, projected_y / factor
+
+
 class FixtureRig:
     source = 'Fixture cameras'
+    sync_available = True
     supports_trigger = True
     min_rate = 0
     max_rate = 30.0
 
-    def __init__(self, workspace):
+    def __init__(self, workspace: dict) -> None:
         self.cameras = camera_records(workspace)
         self.exposures = project_exposures(workspace)
         self.limits = {}
-        self.original = dict.fromkeys(self.exposures, 300)
+        self.outputs = {}
+
         profiles = {
             row['id']: row for row in workspace['opensync']['cameraProfiles']
         }
-        self.outputs = {}
         for camera in workspace['project']['cameras']:
             slot = camera['slot']
+            device_id = camera['deviceId']
             profile = profiles[camera['profileId']]
-            self.limits[camera['deviceId']] = (
+            self.limits[device_id] = (
                 max(1, math.ceil(profile.get('minExposureUs') or 1)),
                 profile.get('maxExposureUs'),
             )
             record = workspace['cameraFiles'][slot]
-            output = saved_camera_output(record)
-            check_camera_output(slot, output, profile)
-            bits = int(output['bitDepth'][4:])
-            factor = 2 if output['sensorBinning'] else 1
-            width, height = 640 // factor, 384 // factor
-            roi = record.get('roi') or {
-                'xStart': 0,
-                'yStart': 0,
-                'xEnd': width,
-                'yEnd': height,
-            }
-            if roi['xEnd'] > width:
-                raise ProjectError(f'{slot}: X end exceeds {width}.')
-            if roi['yEnd'] > height:
-                raise ProjectError(f'{slot}: Y end exceeds {height}.')
-
-            gain_db = max(-120, min(120, output['gainDb']))
-            self.outputs[camera['deviceId']] = roi, bits, factor, gain_db
+            self.outputs[device_id] = _fixture_output(slot, record, profile)
 
         self.trigger_count = 0
         self.pending = deque()
         self.mode = None
+        self.period = None
+        self.due = 0.0
 
-    def open(self):
+    def open(self) -> None:
         pass
 
-    def preview(self, device_id):
-        return self._image(device_id, int(time.monotonic() * 3))
+    def preview(self, device_id: str) -> Image.Image:
+        return self._image(device_id, int(monotonic() * 3))
 
     def _image(self, device_id, pose):
-        index = next(i for i, camera in enumerate(self.cameras) if camera['deviceId'] == device_id)
+        index = next(
+            i
+            for i, camera in enumerate(self.cameras)
+            if camera['deviceId'] == device_id
+        )
         phase = (pose % 60) * math.tau / 60
         dx = 7 * math.sin(phase) + index * 12
         dy = 5 * math.cos(phase) - index * 3
 
-        gain = min(2.1, max(0.08, math.sqrt(self.exposures[device_id] / 300)))
+        exposure_ratio = self.exposures[device_id] / 300
+        gain = min(2.1, max(0.08, math.sqrt(exposure_ratio)))
         roi, bits, factor, gain_db = self.outputs[device_id]
         gain *= 10 ** (gain_db / 20)
+
         width = roi['xEnd'] - roi['xStart']
         height = roi['yEnd'] - roi['yStart']
         dx -= roi['xStart'] * factor
         dy -= roi['yStart'] * factor
+
         image = Image.new('L', (width, height), 34)
         drawing = ImageDraw.Draw(image)
-
-        def project(x, y):
-            projected_x = 78 + x * (1 - y * 0.00024) + y * 0.12 + dx
-            projected_y = 36 + y - x * 0.032 + dy
-            return projected_x / factor, projected_y / factor
-
         corners = [
-            project(0, 0),
-            project(490, 0),
-            project(490, 318),
-            project(0, 318),
+            _project_target(0, 0, dx, dy, factor),
+            _project_target(490, 0, dx, dy, factor),
+            _project_target(490, 318, dx, dy, factor),
+            _project_target(0, 318, dx, dy, factor),
         ]
         drawing.polygon(corners, fill=191)
 
         for row in range(9):
             for col in range(14):
-                x, y = project(24 + 34 * col, 23 + 34 * row)
+                x, y = _project_target(
+                    24 + 34 * col,
+                    23 + 34 * row,
+                    dx,
+                    dy,
+                    factor,
+                )
                 r = (7.3 - 0.09 * row) / factor
                 drawing.ellipse((x - r, y - r, x + r, y + r), fill=26)
                 if row == 4 and col == 6:
-                    drawing.line((x - r * 1.8, y, x + r * 1.8, y), fill=26, width=3)
-                    drawing.line((x, y - r * 1.8, x, y + r * 1.8), fill=26, width=3)
+                    span = r * 1.8
+                    drawing.line((x - span, y, x + span, y), fill=26, width=3)
+                    drawing.line((x, y - span, x, y + span), fill=26, width=3)
 
         levels = [min(255, round(value * gain)) for value in range(256)]
-
         image = image.point(levels)
         if bits > 8:
             pixels = np.asarray(image, dtype=np.uint16) << (bits - 8)
@@ -138,35 +187,32 @@ class FixtureRig:
 
         return image
 
-    def start(self, mode, rate):
+    def start(self, mode: str, rate: float | None) -> None:
         self.pending.clear()
         self.mode = mode
+        self.period = None
         if mode == 'timed':
-            self.period = round(1_000_000_000 / rate)
-            self.due = time.perf_counter_ns() + self.period
+            self.period = 1 / rate
+            self.due = monotonic() + self.period
 
-    def external_trigger(self):
+    def software_trigger(self) -> None:
         if self.mode == 'triggered':
             self.trigger_count += 1
-            self.pending.append((self.trigger_count, time.perf_counter_ns()))
-
-    def software_trigger(self):
-        self.external_trigger()
+            self.pending.append(self.trigger_count)
 
     def next_group(self):
-        if self.mode == 'timed' and time.perf_counter_ns() >= self.due:
+        if self.mode == 'timed' and monotonic() >= self.due:
             self.trigger_count += 1
-            self.pending.append((self.trigger_count, self.due))
+            self.pending.append(self.trigger_count)
             self.due += self.period
 
         if not self.pending:
             return None
 
-        trigger, timestamp = self.pending.popleft()
+        trigger = self.pending.popleft()
         frames = {
             device: {
                 'triggerId': trigger,
-                'triggerTimeNs': timestamp,
                 'exposureUs': exposure,
                 'image': self._image(device, trigger),
             }
@@ -175,64 +221,52 @@ class FixtureRig:
 
         return trigger, frames
 
-    def stop(self):
+    def stop(self) -> None:
         self.mode = None
         self.pending.clear()
 
     def finish_groups(self):
-        stopped = time.perf_counter_ns()
+        stopped = monotonic()
         while self.mode == 'timed' and self.due <= stopped:
             self.trigger_count += 1
-            self.pending.append((self.trigger_count, self.due))
+            self.pending.append(self.trigger_count)
             self.due += self.period
 
         self.mode = None
         while self.pending:
             yield self.next_group()
 
-    def close(self):
+    def close(self) -> None:
         self.stop()
-        self.exposures = self.original.copy()
-
-
-def camera_records(workspace):
-    devices = {device['id']: device for device in workspace['opensync']['cameraDevices']}
-    records = []
-
-    for assignment in workspace['project']['cameras']:
-        device_id = assignment['deviceId']
-        records.append(
-            {
-                'deviceId': device_id,
-                'slot': assignment['slot'],
-                'serial': devices[device_id]['serial'],
-            }
-        )
-
-    return records
 
 
 class HardwareCaptureRig:
-    """
-    Coordinate the wired calibration inputs and restore camera settings.
-
-    The assigned synchronizer drives the common trigger. Camera input counters identify
-    which frames belong to each capture group.
-    """
-
     source = 'Hardware'
 
-    def __init__(self, workspace, camera_devices, synchronizer):
+    def __init__(
+        self,
+        workspace: dict,
+        camera_devices,
+        synchronizer,
+    ) -> None:
         self.cameras = camera_records(workspace)
         self.exposures = project_exposures(workspace)
         self.camera_devices = camera_devices
         self.synchronizer = synchronizer
         self.workspace = workspace
 
-        self.original = {}
+        self.supports_trigger = False
+        self.min_rate = 0
+        self.max_rate = None
+        self.limits = {}
         self.sync_open = False
+        self.sync_available = False
         self.cameras_open = False
         self.sequence_pending = False
+        self.software_wait = deque()
+        self.transfer_timeout = 0.0
+        self.period = None
+        self.timed_deadline = None
 
     def _open_sync(self):
         self.supports_trigger = False
@@ -248,8 +282,8 @@ class HardwareCaptureRig:
     def _open_cameras(self, cameras):
         self.cameras_open = True
         self.camera_devices.open(cameras)
-        self.original = self.camera_devices.exposures().copy()
         limits = self.camera_devices.exposure_limits()
+
         for camera in cameras:
             device = camera['deviceId']
             check_device_exposure(
@@ -260,8 +294,16 @@ class HardwareCaptureRig:
 
         return limits
 
-    def open(self):
-        self._open_sync()
+    def open(self) -> None:
+        try:
+            self._open_sync()
+            self.sync_available = self.sync_open
+        except Exception:
+            self.sync_available = False
+            if self.sync_open:
+                self.synchronizer.close()
+                self.sync_open = False
+
         self.limits = self._open_cameras(self.cameras)
         self.stop()
 
@@ -270,9 +312,10 @@ class HardwareCaptureRig:
         measured = self.camera_devices.exposures()
         for device, value in values.items():
             if measured[device] != value:
-                raise ProjectError(f'{device} did not accept {value} µs.')
+                msg = f'{device} did not accept {value} µs.'
+                raise ProjectError(msg)
 
-    def preview(self, device_id):
+    def preview(self, device_id: str) -> Image.Image:
         camera = next(c for c in self.cameras if c['deviceId'] == device_id)
         try:
             self._open_cameras([camera])
@@ -282,7 +325,7 @@ class HardwareCaptureRig:
         finally:
             self._close_cameras()
 
-    def start(self, mode, rate):
+    def start(self, mode: str, rate: float | None) -> None:
         self._open_sync()
         self._open_cameras(self.cameras)
         self._apply_exposures(self.exposures)
@@ -294,9 +337,10 @@ class HardwareCaptureRig:
         self.synchronizer.start()
 
         self.software_wait = deque()
-        self.transfer_timeout = 1 + max(self.exposures.values()) / 1_000_000
+        max_exposure_us = max(self.exposures.values())
+        self.transfer_timeout = 1 + max_exposure_us / 1_000_000
         self.period = 1 / rate if mode == 'timed' else None
-        self.timed_deadline = self._timed_deadline(time.monotonic())
+        self.timed_deadline = self._timed_deadline(monotonic())
 
     def _timed_deadline(self, now):
         if self.period is None:
@@ -304,31 +348,32 @@ class HardwareCaptureRig:
 
         return now + self.period + self.transfer_timeout
 
-    def software_trigger(self):
+    def software_trigger(self) -> None:
         if not self.supports_trigger:
-            raise RuntimeError('The synchronizer does not support a software trigger.')
+            msg = 'The synchronizer does not support a software trigger.'
+            raise RuntimeError(msg)
 
         self.synchronizer.trigger()
-        self.software_wait.append(time.monotonic() + self.transfer_timeout)
+        self.software_wait.append(monotonic() + self.transfer_timeout)
 
     def _observe(self, packet):
-        now = time.monotonic()
+        now = monotonic()
         if packet:
             self.timed_deadline = self._timed_deadline(now)
             if self.software_wait:
                 self.software_wait.popleft()
         elif self.software_wait and now >= self.software_wait[0]:
-            message = 'An acknowledged software trigger produced no group.'
-            raise SynchronizationLost(message)
+            msg = 'An acknowledged software trigger produced no group.'
+            raise SynchronizationLost(msg)
         elif self.timed_deadline is not None and now >= self.timed_deadline:
-            raise SynchronizationLost('Cameras missed a timed synchronizer trigger.')
+            msg = 'Cameras missed a timed synchronizer trigger.'
+            raise SynchronizationLost(msg)
 
         return packet
 
     def next_group(self):
         self.synchronizer.check_running()
         packet = self.camera_devices.poll_trigger_group()
-
         return self._observe(packet)
 
     def _stop_sequence(self):
@@ -336,7 +381,7 @@ class HardwareCaptureRig:
             self.synchronizer.stop_and_verify()
             self.sequence_pending = False
 
-    def stop(self):
+    def stop(self) -> None:
         try:
             self._stop_sequence()
         finally:
@@ -355,29 +400,15 @@ class HardwareCaptureRig:
             yield self._observe(packet)
 
         if self.software_wait:
-            message = 'An acknowledged software trigger produced no group.'
-            raise SynchronizationLost(message)
+            msg = 'An acknowledged software trigger produced no group.'
+            raise SynchronizationLost(msg)
 
     def _close_cameras(self):
         if not self.cameras_open:
             return
 
-        restores_settings = getattr(
-            self.camera_devices,
-            'restores_camera_settings_on_close',
-            False,
-        )
-        if restores_settings is not True:
-            self.camera_devices.disarm_and_drain()
-            if self.original:
-                self.camera_devices.set_exposures(self.original)
-                if self.camera_devices.exposures() != self.original:
-                    message = 'The prior camera exposures could not be confirmed.'
-                    raise RuntimeError(message)
-
         self.camera_devices.close()
-        self.original = {}
         self.cameras_open = False
 
-    def close(self):
+    def close(self) -> None:
         self.stop()

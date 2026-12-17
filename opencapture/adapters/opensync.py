@@ -3,17 +3,39 @@ import re
 import time
 
 from serial import Serial
+from serial.tools.list_ports import comports
 
 from ..validation import ProjectError
 from .synchronizer import SynchronizerAdapter, SynchronizerCapabilities
 
+
+__all__ = [
+    'CommandRejected',
+    'IncompleteReply',
+    'MAX_SCPI_REPLY_BYTES',
+    'OpenSyncAdapter',
+    'QUIESCENT',
+    'SCPI_REPLY_TIMEOUT',
+    'exchange_scpi',
+    'open_serial_port',
+    'opensync_identity',
+    'pulse_buffer',
+    'pulse_settings',
+    'scan_opensync',
+    'send_pulse_commands',
+]
+
 SCPI_REPLY_TIMEOUT = 1.5
 MAX_SCPI_REPLY_BYTES = 4096
 QUIESCENT = ('IDLE', 'ABORTED')
+_STOP_IN_PROGRESS = (*QUIESCENT, 'ABORT_REQUESTED', 'ABORTING')
+_PICO_USB_ID = (0x2E8A, 0x000A)
+_SCPI_ERROR_PREFIX = re.compile(r'^[+-]?\d+\s*,\s*"')
+_LEVEL_COMMAND = re.compile(r':PULS([1-8]):OUTP:LEV (?:LVT|LVTTL|TTL)')
 
 
 class CommandRejected(RuntimeError):
-    def __init__(self, command, reply, code):
+    def __init__(self, command: str, reply: str, code: int) -> None:
         super().__init__(f'OpenSync rejected {command}: {reply}')
         self.code = code
 
@@ -22,51 +44,65 @@ class IncompleteReply(RuntimeError):
     pass
 
 
-def exchange_scpi(port, command, transcript=None):
+def _read_scpi_line(port, command, deadline, remaining, record):
+    line = bytearray()
+    try:
+        while remaining and time.monotonic() < deadline:
+            byte = port.read(1)
+            if not byte:
+                break
+
+            line.extend(byte)
+            remaining -= len(byte)
+            if byte == b'\n':
+                return line.decode('ascii').strip(), remaining
+    finally:
+        raw = line.decode('ascii', errors='backslashreplace')
+        record['raw'].append(raw.rstrip('\r\n'))
+
+    msg = f'Incomplete OpenSync reply to {command}: {raw!r}'
+    raise IncompleteReply(msg)
+
+
+def exchange_scpi(port, command: str, transcript: list | None = None) -> str:
     request = command + ';:SYST:ERR?\r\n'
     record = {'command': command, 'request': request.rstrip(), 'raw': []}
     if transcript is not None:
         transcript.append(record)
 
     remaining = MAX_SCPI_REPLY_BYTES
-
-    def read_line():
-        nonlocal remaining
-        line = bytearray()
-        try:
-            while remaining and time.monotonic() < deadline:
-                byte = port.read(1)
-                if not byte:
-                    break
-
-                line.extend(byte)
-                remaining -= len(byte)
-                if byte == b'\n':
-                    return line.decode('ascii').strip()
-        finally:
-            raw = line.decode('ascii', errors='backslashreplace')
-            record['raw'].append(raw.rstrip('\r\n'))
-
-        message = f'Incomplete OpenSync reply to {command}: {raw!r}'
-        raise IncompleteReply(message)
-
     try:
         port.write(request.encode('ascii'))
 
         deadline = time.monotonic() + SCPI_REPLY_TIMEOUT
-        response = read_line()
+        response, remaining = _read_scpi_line(
+            port,
+            command,
+            deadline,
+            remaining,
+            record,
+        )
         reply, separator, error = response.rpartition(';')
 
         if not separator:
             error = response
             # Some transports send the query and error queue on separate lines.
-            if command.endswith('?') and not re.match(r'^[+-]?\d+\s*,\s*"', response):
+            if command.endswith('?') and not _SCPI_ERROR_PREFIX.match(
+                response
+            ):
                 reply = response
-                error = read_line()
+                error, remaining = _read_scpi_line(
+                    port,
+                    command,
+                    deadline,
+                    remaining,
+                    record,
+                )
 
         fields = next(csv.reader([error]), [])
         if not fields or not fields[0].strip().lstrip('+-').isdigit():
-            raise RuntimeError(f'Invalid OpenSync acknowledgement: {error!r}')
+            msg = f'Invalid OpenSync acknowledgement: {error!r}'
+            raise RuntimeError(msg)
 
         record['acknowledgement'] = error
         code = int(fields[0])
@@ -82,7 +118,12 @@ def exchange_scpi(port, command, transcript=None):
         raise
 
 
-def send_pulse_commands(port, commands, transcript=None, stop_requested=None):
+def send_pulse_commands(
+    port,
+    commands,
+    transcript: list | None = None,
+    stop_requested=None,
+) -> None:
     for command in commands:
         if stop_requested is not None and stop_requested.is_set():
             return
@@ -90,9 +131,7 @@ def send_pulse_commands(port, commands, transcript=None, stop_requested=None):
         try:
             exchange_scpi(port, command, transcript)
         except CommandRejected as error:
-            level_command = re.fullmatch(
-                r':PULS([1-8]):OUTP:LEV (?:LVT|LVTTL|TTL)', command,
-            )
+            level_command = _LEVEL_COMMAND.fullmatch(command)
             if error.code != -113 or not level_command:
                 raise
 
@@ -104,7 +143,7 @@ def send_pulse_commands(port, commands, transcript=None, stop_requested=None):
                 )
 
 
-def opensync_identity(reply):
+def opensync_identity(reply: str) -> tuple[str, str] | None:
     fields = next(csv.reader([reply]), [])
     model = [field.strip().casefold() for field in fields[:2]]
     if len(fields) != 4 or model != ['openpiv', 'opensync']:
@@ -116,21 +155,20 @@ def opensync_identity(reply):
     return serial, fields[3].strip()
 
 
-def open_serial_port(name):
+def open_serial_port(name: str):
     return Serial(name, baudrate=19200, timeout=0.75, write_timeout=0.75)
 
 
-def scan_opensync():
-    from serial.tools.list_ports import comports
-
+def scan_opensync() -> tuple[list[dict], list[str]]:
     devices = {}
     issues = []
-
     ambiguous = set()
+
     for info in comports():
         # The OpenSync PWA uses the Pico USB CDC vendor and product IDs.
-        if (info.vid, info.pid) != (0x2E8A, 0x000A):
+        if (info.vid, info.pid) != _PICO_USB_ID:
             continue
+
         try:
             with open_serial_port(info.device) as port:
                 response = exchange_scpi(port, '*IDN?')
@@ -144,8 +182,8 @@ def scan_opensync():
             if device_id in devices or device_id in ambiguous:
                 devices.pop(device_id, None)
                 ambiguous.add(device_id)
-                message = f'Multiple OpenSync ports reported serial {serial}.'
-                raise ValueError(message)
+                msg = f'Multiple OpenSync ports reported serial {serial}.'
+                raise ValueError(msg)
 
             devices[device_id] = {
                 'id': device_id,
@@ -162,18 +200,18 @@ def scan_opensync():
     return list(devices.values()), issues
 
 
-def pulse_buffer(channel, edges):
+def pulse_buffer(channel: int, edges) -> str:
     if len(edges) not in (2, 4):
-        message = 'OpenSync requires one or two pulses per enabled output.'
-        raise ProjectError(message)
+        msg = 'OpenSync requires one or two pulses per enabled output.'
+        raise ProjectError(msg)
 
     parts = []
     previous = 0
     for rising, falling in zip(edges[::2], edges[1::2]):
         overlap = rising < previous or (parts and rising == previous)
         if falling <= rising or overlap:
-            message = f'Invalid edge times for OpenSync output {channel}.'
-            raise ProjectError(message)
+            msg = f'Invalid edge times for OpenSync output {channel}.'
+            raise ProjectError(msg)
 
         if rising > previous:
             parts.extend(('OFF', f'{(rising - previous) * 1e6:.12g}US'))
@@ -184,14 +222,15 @@ def pulse_buffer(channel, edges):
     return ','.join(parts)
 
 
-def pulse_settings(clock, pulses):
+def pulse_settings(clock: dict, pulses: dict) -> list[tuple[str, object]]:
     channels = {f'channel_{number}' for number in range(1, 9)}
     extra_inputs = 'trigger_inputs' in clock or 'gate_inputs' in clock
     if pulses.keys() - channels or extra_inputs:
-        message = 'OpenSync supports eight outputs, one trigger and one gate.'
-        raise ProjectError(message)
+        msg = 'OpenSync supports eight outputs, one trigger and one gate.'
+        raise ProjectError(msg)
     if clock['bcounter'] > 30_000_000:
-        raise ProjectError('OpenSync supports up to 30,000,000 clock bursts.')
+        msg = 'OpenSync supports up to 30,000,000 clock bursts.'
+        raise ProjectError(msg)
     if clock['state']:
         raise ProjectError('Load the OpenSync clock in its idle state.')
 
@@ -221,7 +260,8 @@ def pulse_settings(clock, pulses):
         if gate_mode == 'CHAN':
             mode = pulse['gate_mode']
             if mode not in ('OUTP', 'DIS'):
-                raise ProjectError('Select output inhibit or disable the channel gate.')
+                msg = 'Select output inhibit or disable the channel gate.'
+                raise ProjectError(msg)
 
             settings.append((prefix + 'CGAT:MOD', mode))
             if mode == 'OUTP':
@@ -248,12 +288,14 @@ def pulse_settings(clock, pulses):
 
 
 class OpenSyncAdapter(SynchronizerAdapter):
-    def __init__(self, transcript=None):
+    def __init__(self, transcript: list | None = None) -> None:
         super().__init__(transcript)
         # Only publish a verified handle as port, even during recovery.
         self._serial = None
         self.port = None
-        self.identity = None
+        self.selector = None
+        self.firmware = None
+        self.command_version = None
         self.owns_sequence = False
         self.armed = False
         self.loaded = False
@@ -261,24 +303,28 @@ class OpenSyncAdapter(SynchronizerAdapter):
         self.cleanup_status = None
 
     @classmethod
-    def scan(cls):
+    def scan(cls) -> tuple[list[dict], list[str]]:
         return scan_opensync()
 
     @classmethod
-    def validate_selector(cls, device_id):
+    def validate_selector(cls, device_id: str) -> None:
         prefix, _, serial = (device_id or '').partition(':')
         if prefix != 'opensync' or not serial.strip():
-            raise ProjectError(
-                'Use the opensync:<serial> selector from opencapture devices or '
-                'refresh Assign Synchronizers and save the identified OpenSync.'
+            msg = (
+                'Use the opensync:<serial> selector from opencapture devices '
+                'or refresh Assign Synchronizers and save the identified '
+                'OpenSync.'
             )
+            raise ProjectError(msg)
 
-    def connect(self, device_id):
+    def connect(self, device_id: str) -> None:
         if self.owns_sequence:
-            raise RuntimeError('Confirm the previous OpenSync session stopped.')
+            msg = 'Confirm the previous OpenSync session stopped.'
+            raise RuntimeError(msg)
 
         if self._serial is not None:
-            raise RuntimeError('Close the previous OpenSync session first.')
+            msg = 'Close the previous OpenSync session first.'
+            raise RuntimeError(msg)
 
         self.identity = None
         self.loaded = False
@@ -294,11 +340,11 @@ class OpenSyncAdapter(SynchronizerAdapter):
 
         if len(matches) != 1:
             detail = ' '.join(issues)
-            message = (
+            msg = (
                 f'OpenSync {self.selector!r} is unavailable or ambiguous. '
                 'Refresh Assign Synchronizers and save the identified device.'
             )
-            raise RuntimeError(f'{message} {detail}'.strip())
+            raise RuntimeError(f'{msg} {detail}'.strip())
 
         device = matches[0]
         port = open_serial_port(device['port'])
@@ -307,8 +353,8 @@ class OpenSyncAdapter(SynchronizerAdapter):
         changed = self.identity is not None and identity != self.identity
         reported = opensync_identity(identity)
         if reported is None:
-            message = 'The selected port did not identify as OpenSync.'
-            raise RuntimeError(message)
+            msg = 'The selected port did not identify as OpenSync.'
+            raise RuntimeError(msg)
 
         canonical = f'opensync:{reported[0]}'
         wrong_serial = self.selector != canonical
@@ -330,51 +376,63 @@ class OpenSyncAdapter(SynchronizerAdapter):
         self.selector = canonical
         self.port = port
 
-    def capabilities(self, wiring=None):
+    def capabilities(
+        self,
+        wiring: dict | None = None,
+    ) -> SynchronizerCapabilities:
         if wiring is not None:
             builds = wiring.get('softwareTriggerBuilds', [])
-            self.software_trigger = [self.firmware, self.command_version] in builds
+            build_pair = [self.firmware, self.command_version]
+            self.software_trigger = build_pair in builds
 
         return SynchronizerCapabilities(
             software_trigger=self.software_trigger,
             start_modes=('software', 'physical'),
         )
 
-    def load(self, clock_params, pulse_params):
+    def load(self, clock_params: dict, pulse_params: dict) -> None:
         self.loaded = False
         settings = pulse_settings(clock_params, pulse_params)
         status = exchange_scpi(self.port, ':DEV:STAT?', self.transcript)
         if status not in QUIESCENT:
-            raise RuntimeError(f'OpenSync must be idle. It reported {status}.')
+            msg = f'OpenSync must be idle. It reported {status}.'
+            raise RuntimeError(msg)
 
         commands = [f':PULS{channel}:RES' for channel in range(9)]
         commands.extend(f'{name} {value}' for name, value in settings)
         self.owns_sequence = True
-        send_pulse_commands(self.port, commands, self.transcript, self.cancelled)
+        send_pulse_commands(
+            self.port,
+            commands,
+            self.transcript,
+            self.cancelled,
+        )
         self.loaded = self.cancelled is None or not self.cancelled.is_set()
 
-    def arm(self):
+    def arm(self) -> None:
         if not self.loaded:
             raise RuntimeError('Load the OpenSync timing before arming.')
         if self.status() not in QUIESCENT:
-            raise RuntimeError('OpenSync left idle before the cameras were ready.')
+            msg = 'OpenSync left idle before the cameras were ready.'
+            raise RuntimeError(msg)
 
         self.owns_sequence = True
         self.armed = True
         exchange_scpi(self.port, ':PULS0:STAT 1', self.transcript)
 
-    def status(self):
+    def status(self) -> str:
         return exchange_scpi(self.port, ':DEV:STAT?')
 
-    def start(self):
+    def start(self) -> None:
         if not self.armed:
             raise RuntimeError('Arm OpenSync before starting.')
 
         exchange_scpi(self.port, ':DEV:START', self.transcript)
 
-    def trigger(self):
+    def trigger(self) -> None:
         if not self.software_trigger:
-            raise RuntimeError('The OpenSync firmware has no qualified *TRG.')
+            msg = 'The OpenSync firmware has no qualified *TRG.'
+            raise RuntimeError(msg)
 
         exchange_scpi(self.port, '*TRG', self.transcript)
 
@@ -386,16 +444,17 @@ class OpenSyncAdapter(SynchronizerAdapter):
             exchange_scpi(self.port, ':DEV:STOP', self.transcript)
         except CommandRejected:
             # Firmware rejects STOP when an abort is already in progress.
-            if self.status() not in (*QUIESCENT, 'ABORT_REQUESTED', 'ABORTING'):
+            if self.status() not in _STOP_IN_PROGRESS:
                 raise
 
-    def disarm_sequence(self):
+    def _disarm_sequence(self) -> str | None:
         if not self.owns_sequence:
-            return
+            return None
 
         status = exchange_scpi(self.port, ':DEV:STAT?', self.transcript)
         if status not in QUIESCENT:
-            raise RuntimeError(f'OpenSync has not confirmed stop: {status}.')
+            msg = f'OpenSync has not confirmed stop: {status}.'
+            raise RuntimeError(msg)
 
         exchange_scpi(self.port, ':PULS0:STAT 0', self.transcript)
         self.owns_sequence = False
@@ -403,7 +462,7 @@ class OpenSyncAdapter(SynchronizerAdapter):
         self.cleanup_status = status
         return status
 
-    def stop(self):
+    def stop(self) -> str | None:
         if not self.owns_sequence:
             return self.cleanup_status
 
@@ -425,6 +484,8 @@ class OpenSyncAdapter(SynchronizerAdapter):
             else:
                 return self.cleanup_status
 
+        return self.cleanup_status
+
     def _close_serial_port(self):
         self.port = None
         if self._serial is not None:
@@ -434,29 +495,29 @@ class OpenSyncAdapter(SynchronizerAdapter):
     def _stop_connected_sequence(self):
         status = self.status()
         armed_idle = self.armed and status == 'IDLE'
-        if armed_idle or status not in (*QUIESCENT, 'ABORT_REQUESTED', 'ABORTING'):
+        if armed_idle or status not in _STOP_IN_PROGRESS:
             self._request_stop()
             status = self.status()
 
         deadline = time.monotonic() + 4
         while status not in QUIESCENT:
             if time.monotonic() >= deadline:
-                message = 'OpenSync did not confirm that acquisition stopped.'
-                raise RuntimeError(message)
+                msg = 'OpenSync did not confirm that acquisition stopped.'
+                raise RuntimeError(msg)
 
             time.sleep(0.025)
             status = self.status()
 
-        return self.disarm_sequence()
+        return self._disarm_sequence()
 
-    def close(self):
+    def close(self) -> str | None:
         try:
             if self.owns_sequence:
                 if self.port is not None and self.port.is_open:
                     if self.armed and self.status() not in QUIESCENT:
                         return self._stop_connected_sequence()
 
-                    return self.disarm_sequence()
+                    return self._disarm_sequence()
 
                 return self.stop()
 

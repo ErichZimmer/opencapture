@@ -1,54 +1,35 @@
-project('opencapture', version: '0.3.0', meson_version: '>=1.3')
+project('opencapture', version: files('opencapture/VERSION'), meson_version: '>=1.3')
 
-system = host_machine.system()
-cpu = host_machine.cpu_family()
-
-if system == 'windows' and cpu == 'x86_64'
-  bundle = 'windows-x86_64'
-elif system == 'linux' and cpu == 'x86_64'
-  bundle = 'linux-x86_64'
-elif system == 'darwin' and cpu in ['x86_64', 'aarch64']
-  bundle = 'macos-universal2'
-else
-  error('No OpenCapture CTI bundle for ' + system + ' / ' + cpu)
-endif
-
-python = import('python').find_installation(pure: false)
+python = import('python').find_installation(pure: true)
 package_dir = python.get_install_dir() / 'opencapture'
-producers = 'external/cti/basler'
 checks = run_command(
-  python, files('opencapture/assets.py'), producers,
+  python, files('opencapture/assets.py'),
   check: false,
 )
 if checks.returncode() != 0
   error(checks.stderr().strip())
 endif
 
-install_data(
-  producers / bundle / 'ProducerGEV.cti',
-  producers / bundle / 'ProducerU3V.cti',
-  producers / bundle / 'License.txt',
-  producers / bundle / 'pylon_Third-Party_Licenses.txt',
-  install_dir: package_dir / 'adapters/cti/basler',
-)
-
 python.install_sources(
   'opencapture/__init__.py',
   'opencapture/__main__.py',
+  'opencapture/VERSION',
   'opencapture/acquisition/__init__.py',
+  'opencapture/acquisition/_execution.py',
+  'opencapture/acquisition/_storage.py',
+  'opencapture/acquisition/_waveform.py',
+  'opencapture/acquisition/_writer.py',
   'opencapture/acquisition/api.py',
   'opencapture/acquisition/buffer.py',
   'opencapture/acquisition/camera.py',
   'opencapture/acquisition/controller.py',
   'opencapture/acquisition/hardware.py',
   'opencapture/acquisition/sequence.py',
-  'opencapture/acquisition/sharpness.py',
   'opencapture/acquisition/simulated.py',
   'opencapture/adapters/__init__.py',
   'opencapture/adapters/camera.py',
   'opencapture/adapters/cti.py',
   'opencapture/adapters/discovery.py',
-  'opencapture/adapters/genicam.py',
   'opencapture/adapters/opensync.py',
   'opencapture/adapters/registry.py',
   'opencapture/adapters/synchronizer.py',
@@ -65,11 +46,13 @@ python.install_sources(
   'opencapture/dataset.py',
   'opencapture/experiment.py',
   'opencapture/host.py',
+  'opencapture/preview.py',
   'opencapture/profiles/__init__.py',
   'opencapture/profiles/definitions.py',
   'opencapture/profiles/library.py',
   'opencapture/profiles/records.py',
   'opencapture/projects/__init__.py',
+  'opencapture/projects/_records.py',
   'opencapture/projects/assignments.py',
   'opencapture/projects/folder_picker.py',
   'opencapture/projects/folders.py',
