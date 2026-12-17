@@ -1,4 +1,5 @@
 import {request} from '../api.js';
+import {applyAutoscaleParam} from '../preferences.js';
 import {button, element, field, input} from './controls.js';
 import {createDialog, showError} from './dialog.js';
 
@@ -73,7 +74,10 @@ export async function showCaptureReview(path, trigger) {
             const order = review.aligned
                 ? (sample - 1) * review.roles.length + role.selectedIndex + 1
                 : sample;
-            const url = path + '/review/' + camera.value + '/' + order;
+            const target = applyAutoscaleParam(
+                new URL(path + '/review/' + camera.value + '/' + order, location.origin)
+            );
+            const url = target.pathname + target.search;
             if (preview.getAttribute('src') !== url) {
                 preview.alt = 'Buffered camera frame';
                 preview.src = url;

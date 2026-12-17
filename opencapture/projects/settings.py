@@ -1,11 +1,21 @@
 from dataclasses import dataclass
 
 
+__all__ = [
+    'AcquisitionSettings',
+    'DEFAULT_DIODE_PULSE_DURATION_US',
+    'DEFAULT_PULSE_ENERGY_PERCENT',
+]
+
+DEFAULT_DIODE_PULSE_DURATION_US = 20
+DEFAULT_PULSE_ENERGY_PERCENT = 20
+
+
 @dataclass(frozen=True, slots=True)
 class AcquisitionSettings:
     interframe_us: int | None = 100
-    diode_pulse_duration_us: int | float | None = None
-    pulse_energy_percent: int = 25
+    diode_pulse_duration_us: int | float = DEFAULT_DIODE_PULSE_DURATION_US
+    pulse_energy_percent: int = DEFAULT_PULSE_ENERGY_PERCENT
     sample_count: int = 100
     trigger_mode: str = 'free'
     repetition_frequency_hz: int | float | None = 1
@@ -20,7 +30,7 @@ class AcquisitionSettings:
     start: str = 'software'
 
     @classmethod
-    def from_record(cls, record):
+    def from_record(cls, record: dict) -> 'AcquisitionSettings':
         return cls(
             interframe_us=record['interframeUs'],
             diode_pulse_duration_us=record.get('diodePulseDurationUs'),
@@ -39,7 +49,7 @@ class AcquisitionSettings:
             keep_incomplete_capture=record['keepIncompleteCapture'],
         )
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'interframeUs': self.interframe_us,
             'diodePulseDurationUs': self.diode_pulse_duration_us,
@@ -58,7 +68,7 @@ class AcquisitionSettings:
             'sendLive': self.send_live,
         }
 
-    def as_capture(self, start, *, include_energy):
+    def as_capture(self, start: str, *, include_energy: bool) -> dict:
         timing = 'free_run' if self.trigger_mode == 'free' else 'hardware'
         capture = {
             'mode': self.mode,
@@ -74,10 +84,10 @@ class AcquisitionSettings:
             'keep_incomplete_capture': self.keep_incomplete_capture,
             'save_tiffs': self.save_tiffs,
         }
-        
+
         if include_energy:
             capture['pulse_energy_percent'] = self.pulse_energy_percent
-        elif self.diode_pulse_duration_us is not None:
+        else:
             capture['diode_pulse_duration_us'] = self.diode_pulse_duration_us
 
         return capture

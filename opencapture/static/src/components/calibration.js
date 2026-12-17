@@ -1,4 +1,5 @@
 import {request} from '../api.js';
+import {applyAutoscaleParam} from '../preferences.js';
 import {button, element} from './controls.js';
 import {createDialog, showError} from './dialog.js';
 
@@ -25,7 +26,10 @@ async function confirmAction(label, prompt, trigger) {
     return confirmed;
 }
 
-export async function showCalibration(projectId, trigger) {
+export async function showCalibration(project, saveCalibration, trigger) {
+    const projectId = typeof project === 'string' ? project : project.id;
+    const initialCalibration = typeof project === 'string' ? {} : (project.calibration ?? {});
+
     const dialog = await createDialog('Capture Calibration Images', 'calibration', trigger);
     dialog.host.configure({dismissible: false});
     dialog.body.append(document.querySelector('#calibration-window').content.cloneNode(true));
@@ -52,7 +56,22 @@ export async function showCalibration(projectId, trigger) {
 
     let snapshot;
     let savedGroups = [];
-    let timing = 'timed';
+    let timing = initialCalibration.timing === 'triggered' ? 'triggered' : 'timed';
+    let preferredCamera = initialCalibration.camera ?? null;
+    let lastValidRate = typeof initialCalibration.rateHz === 'number' && Number.isFinite(initialCalibration.rateHz) && initialCalibration.rateHz > 0
+        ? initialCalibration.rateHz
+        : 1;
+
+    for (const radio of timings) {
+        radio.checked = radio.value === timing;
+    }
+
+    retain.checked = initialCalibration.retain !== undefined ? Boolean(initialCalibration.retain) : true;
+    rate.value = initialCalibration.rateHz ?? 1;
+    z.value = initialCalibration.z ?? '';
+    if (initialCalibration.units) {
+        units.value = initialCalibration.units;
+    }
 
     let selected = null;
     let reviewingSaved = false;
@@ -150,6 +169,9 @@ export async function showCalibration(projectId, trigger) {
 
         if (previous) {
             camera.value = previous.slot;
+        } else if (preferredCamera && slots.has(preferredCamera)) {
+            camera.value = preferredCamera;
+            preferredCamera = null;
         }
 
         camera.disabled = slots.size === 0;
@@ -359,6 +381,7 @@ export async function showCalibration(projectId, trigger) {
 
             const endpoint = reviewingSaved ? saved : base;
             const url = new URL(endpoint + '/frame/' + encodeURIComponent(slot), location.origin);
+            applyAutoscaleParam(url);
             if (group) {
                 url.searchParams.set('group', group.number);
             }
@@ -526,11 +549,42 @@ export async function showCalibration(projectId, trigger) {
         render();
     }
 
+    function readCalibrationDraft() {
+        const parsedRate = rate.value.trim() === '' ? lastValidRate : rate.valueAsNumber;
+        const rateHz = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : lastValidRate;
+        lastValidRate = rateHz;
+
+        const rawZ = z.value.trim();
+        const parsedZ = rawZ === '' ? null : Number(rawZ);
+        const position = parsedZ !== null && Number.isFinite(parsedZ) ? parsedZ : null;
+
+        return {
+            timing,
+            retain: retain.checked,
+            rateHz,
+            z: position,
+            units: units.value,
+            camera: camera.value || null
+        };
+    }
+
+    async function persistCalibration() {
+        if (typeof saveCalibration !== 'function') {
+            return;
+        }
+
+        await saveCalibration(readCalibrationDraft());
+    }
+
     async function requestPreview() {
         const revision = version;
         const slot = camera.value;
+        await persistCalibration();
+        const requestUrl = applyAutoscaleParam(
+            new URL(base + '/preview/' + encodeURIComponent(slot), location.origin)
+        );
         const response = await fetch(
-            base + '/preview/' + encodeURIComponent(slot),
+            requestUrl,
             {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
@@ -593,6 +647,7 @@ export async function showCalibration(projectId, trigger) {
     async function publish() {
         const prompt = 'Save all unsaved groups as TIFFs and archive any previous set?';
         if (await confirmAction('Save', prompt, save)) {
+            await persistCalibration();
             snapshot = await post('save');
             replaced = true;
             reviewSaved(snapshot.savedGroups);
@@ -621,6 +676,7 @@ export async function showCalibration(projectId, trigger) {
             }
 
             await applySettings();
+            await persistCalibration();
             snapshot = await post(
                 'start',
                 {
@@ -643,6 +699,7 @@ export async function showCalibration(projectId, trigger) {
     const fire = button('Trigger', function triggerGroup() {
         run(async function triggerFresh() {
             await applySettings();
+            await persistCalibration();
             snapshot = await post('trigger');
             render();
         }, fire);
@@ -686,7 +743,7 @@ export async function showCalibration(projectId, trigger) {
 
     await run(async function openSession() {
         try {
-            snapshot = await request(base, 'POST', {});
+            snapshot = await request(base, 'POST', {retain: retain.checked});
         } catch (error) {
             const files = await request(saved);
             if (!files.groups.length) {
@@ -703,6 +760,10 @@ export async function showCalibration(projectId, trigger) {
             reviewSaved(files.groups);
             await showError('Acquisition unavailable', error, exit);
             return;
+        }
+
+        if (z.value.trim() !== '' || units.value !== 'mm') {
+            snapshot = await applySettings();
         }
 
         rate.min = snapshot.rateLimits[0] ?? '';

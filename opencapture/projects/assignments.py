@@ -7,13 +7,32 @@ from ..profiles.definitions import (
 from ..validation import (
     CAMERA_OUTPUT_FUNCTIONS,
     CAMERA_SLOTS,
-    SIGNAL_FIELDS,
     CATALOGS,
+    SIGNAL_FIELDS,
     ProjectError,
     camera_identity,
     validate_cameras,
     validate_synchronizer,
 )
+
+
+__all__ = [
+    'CameraAssignment',
+    'DEVICE_TYPES',
+    'ROUTING_FUNCTIONS',
+    'SynchronizerAssignment',
+    'SynchronizerRegistration',
+    'catalog_index',
+    'device_identity',
+    'device_ids',
+    'profile_ids',
+    'project_catalog',
+    'project_record',
+    'read_camera_assignments',
+    'read_synchronizer_assignment',
+    'remember_assignment',
+    'workspace_catalog',
+]
 
 DEVICE_TYPES = ('cameraDevices', 'devices')
 ROUTING_FUNCTIONS = {
@@ -46,10 +65,10 @@ class CameraAssignment:
     slot: str
 
     @classmethod
-    def from_record(cls, row):
+    def from_record(cls, row: dict) -> 'CameraAssignment':
         return cls(row['deviceId'], row['profileId'], row['slot'])
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {
             'deviceId': self.device_id,
             'profileId': self.profile_id,
@@ -62,7 +81,7 @@ class SynchronizerRegistration:
     device_id: str
     profile_id: str
 
-    def as_record(self):
+    def as_record(self) -> dict:
         return {'deviceId': self.device_id, 'profileId': self.profile_id}
 
 
@@ -80,16 +99,18 @@ class SynchronizerAssignment:
     trigger_voltages: tuple[float, ...] | None = None
     gate_voltages: tuple[float, ...] | None = None
 
-    def signal_settings(self):
-        return {
-            name: list(values)
-            for name in SIGNAL_FIELDS.values()
-            if (values := getattr(self, name)) is not None
-        }
+    def signal_settings(self) -> dict[str, list]:
+        settings = {}
+        for name in SIGNAL_FIELDS.values():
+            values = getattr(self, name)
+            if values is not None:
+                settings[name] = list(values)
 
-    def as_record(self):
+        return settings
+
+    def as_record(self) -> dict:
         signals = self.signal_settings()
-        return {
+        record = {
             'deviceId': self.device_id,
             'profileId': self.profile_id,
             'laserProfileId': self.laser_profile_id,
@@ -97,11 +118,12 @@ class SynchronizerAssignment:
             'trigger': self.trigger,
             'gate': self.gate,
             'registrations': [item.as_record() for item in self.registrations],
-            **{
-                key: signals[name]
-                for key, name in SIGNAL_FIELDS.items() if name in signals
-            },
         }
+        for key, name in SIGNAL_FIELDS.items():
+            if name in signals:
+                record[key] = signals[name]
+
+        return record
 
 
 def read_camera_assignments(rows, ids) -> tuple[CameraAssignment, ...]:
@@ -115,6 +137,11 @@ def read_synchronizer_assignment(row, ids) -> SynchronizerAssignment:
         SynchronizerRegistration(item['deviceId'], item['profileId'])
         for item in row['registrations']
     )
+    signals = {
+        field: tuple(row[key])
+        for key, field in SIGNAL_FIELDS.items()
+        if key in row
+    }
 
     return SynchronizerAssignment(
         device_id=row['deviceId'],
@@ -124,14 +151,11 @@ def read_synchronizer_assignment(row, ids) -> SynchronizerAssignment:
         trigger=row['trigger'],
         gate=row['gate'],
         registrations=registrations,
-        **{
-            field: tuple(row[key])
-            for key, field in SIGNAL_FIELDS.items() if key in row
-        },
+        **signals,
     )
 
 
-def project_record(project):
+def project_record(project: dict) -> dict:
     return {
         **project,
         'cameras': [camera.as_record() for camera in project['cameras']],
@@ -139,7 +163,7 @@ def project_record(project):
     }
 
 
-def profile_ids(project):
+def profile_ids(project: dict) -> dict[str, set]:
     sync = project['synchronizer']
     sync_profiles = {entry.profile_id for entry in sync.registrations}
     sync_profiles.add(sync.profile_id)
@@ -151,7 +175,7 @@ def profile_ids(project):
     }
 
 
-def device_ids(project):
+def device_ids(project: dict) -> dict[str, set]:
     registrations = project['synchronizer'].registrations
     return {
         'cameraDevices': {camera.device_id for camera in project['cameras']},
@@ -159,72 +183,101 @@ def device_ids(project):
     }
 
 
-def project_catalog(project):
+def project_catalog(project: dict) -> dict:
     saved = project['setupRecords']
     categories = PROFILE_TYPES + DEVICE_TYPES
-    
+
     if not isinstance(saved, dict) or saved.keys() - set(categories):
         raise ProjectError('Invalid project setup records.', 409)
 
-    functions = {
-        key: [{'id': identifier, 'name': name} for identifier, name in rows]
-        for key, rows in ROUTING_FUNCTIONS.items()
-    }
+    catalog = {'schemaVersion': 1}
+    for key, rows in ROUTING_FUNCTIONS.items():
+        catalog[key] = [
+            {'id': identifier, 'name': name}
+            for identifier, name in rows
+        ]
+    for key in categories:
+        catalog[key] = saved.get(key, [])
 
-    return {
-        'schemaVersion': 1,
-        **functions,
-        **{key: saved.get(key, []) for key in categories},
-    }
+    return catalog
 
 
-def catalog_index(definitions):
-    schema = definitions.get('schemaVersion') if isinstance(definitions, dict) else None
-    if type(schema) is not int or schema != 1:
-        raise ProjectError('Unsupported device catalog schema.', 409)
+def _index_category(definitions, category):
+    records = definitions.get(category)
+    if not isinstance(records, list):
+        msg = f'Missing {category} in the device catalog.'
+        raise ProjectError(msg, 409)
 
-    ids = {}
-    for category in CATALOGS:
-        records = definitions.get(category)
-        if not isinstance(records, list):
-            message = f'Missing {category} in the device catalog.'
-            raise ProjectError(message, 409)
+    values = {}
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get('name'), str)
+        ):
+            msg = f'Invalid {category} record in the device catalog.'
+            raise ProjectError(msg, 409)
 
-        values = {}
-        for record in records:
-            if not isinstance(record, dict) or not isinstance(record.get('name'), str):
-                message = f'Invalid {category} record in the device catalog.'
-                raise ProjectError(message, 409)
+        identifier = record.get('id')
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or identifier in values
+        ):
+            msg = f'Invalid or duplicate {category} ID in the device catalog.'
+            raise ProjectError(msg, 409)
+        values[identifier] = record
 
-            identifier = record.get('id')
-            if not isinstance(identifier, str) or not identifier or identifier in values:
-                message = f'Invalid or duplicate {category} ID in the device catalog.'
-                raise ProjectError(message, 409)
-            values[identifier] = record
+    return values
 
-        ids[category] = values
 
-    for category in PROFILE_TYPES:
-        for record in definitions[category]:
-            fields = {k: v for k, v in record.items() if k != 'archived'}
-            parse_profile_record(category, fields)
-
-    for camera in definitions['cameraDevices']:
+def _validate_camera_devices(cameras, camera_profiles):
+    for camera in cameras:
         for key in ('vendor', 'model'):
-            if camera.get(key) is not None and not isinstance(camera[key], str):
-                message = f'The camera {key} must be text in the device catalog.'
-                raise ProjectError(message, 409)
+            value = camera.get(key)
+            if value is not None and not isinstance(value, str):
+                msg = f'The camera {key} must be text in the device catalog.'
+                raise ProjectError(msg, 409)
 
         default = camera.get('defaultProfileId')
         if default is not None and (
-            not isinstance(default, str) or default not in ids['cameraProfiles']
+            not isinstance(default, str) or default not in camera_profiles
         ):
-            raise ProjectError('Unknown default camera profile in the device catalog.', 409)
+            msg = 'Unknown default camera profile in the device catalog.'
+            raise ProjectError(msg, 409)
+
+
+def catalog_index(definitions: dict) -> dict[str, dict[str, dict]]:
+    schema = (
+        definitions.get('schemaVersion')
+        if isinstance(definitions, dict)
+        else None
+    )
+    if type(schema) is not int or schema != 1:
+        raise ProjectError('Unsupported device catalog schema.', 409)
+
+    ids = {
+        category: _index_category(definitions, category)
+        for category in CATALOGS
+    }
+
+    for category in PROFILE_TYPES:
+        for record in definitions[category]:
+            fields = {
+                key: value
+                for key, value in record.items()
+                if key != 'archived'
+            }
+            parse_profile_record(category, fields)
+
+    _validate_camera_devices(
+        definitions['cameraDevices'],
+        ids['cameraProfiles'],
+    )
 
     return ids
 
 
-def device_identity(category, device):
+def device_identity(category: str, device: dict) -> tuple:
     identity = (device['id'], device.get('adapter'))
     if category == 'cameraDevices':
         return (*identity, *camera_identity(device))
@@ -232,7 +285,41 @@ def device_identity(category, device):
     return (*identity, device.get('serial'))
 
 
-def workspace_catalog(saved, project, library, inventory):
+def _merge_catalog_devices(category, saved_rows, found_rows, assigned_ids):
+    devices = {row['id']: {**row, 'connected': True} for row in found_rows}
+    issues = []
+    kind = 'camera' if category == 'cameraDevices' else 'synchronizer'
+
+    for row in saved_rows:
+        identifier = row['id']
+        if identifier not in assigned_ids:
+            continue
+
+        connected = devices.get(identifier)
+        if connected is not None:
+            same_device = (
+                device_identity(category, row)
+                == device_identity(category, connected)
+            )
+            if same_device:
+                continue
+
+            issues.append(
+                f'Discovered {kind} ID {identifier!r} conflicts with '
+                f'the saved {kind} identity. The assignment is offline.'
+            )
+
+        devices[identifier] = {**row, 'connected': False}
+
+    return list(devices.values()), issues
+
+
+def workspace_catalog(
+    saved: dict,
+    project: dict,
+    library: dict,
+    inventory: dict,
+) -> tuple[dict, list[str]]:
     result = dict(saved)
     used = profile_ids(project)
 
@@ -247,35 +334,20 @@ def workspace_catalog(saved, project, library, inventory):
     issues = list(inventory['issues'])
     assigned = device_ids(project)
     for key in DEVICE_TYPES:
-        found = inventory[key]
-        devices = {row['id']: {**row, 'connected': True} for row in found}
-        for row in saved[key]:
-            identifier = row['id']
-            
-            if identifier not in assigned[key]:
-                continue
-
-            connected = devices.get(identifier)
-            if connected is not None:
-                if device_identity(key, row) == device_identity(key, connected):
-                    continue
-
-                kind = 'camera' if key == 'cameraDevices' else 'synchronizer'
-                issues.append(
-                    f'Discovered {kind} ID {identifier!r} conflicts with '
-                    f'the saved {kind} identity. The assignment is offline.'
-                )
-
-            devices[identifier] = {**row, 'connected': False}
-
-        result[key] = list(devices.values())
+        merged, device_issues = _merge_catalog_devices(
+            key,
+            saved[key],
+            inventory[key],
+            assigned[key],
+        )
+        result[key] = merged
+        issues.extend(device_issues)
 
     matches = {
         profile['name'].casefold(): profile['id']
         for profile in result['cameraProfiles']
         if not profile.get('archived')
     }
-
     known = set(matches.values())
     for camera in result['cameraDevices']:
         default = camera.get('defaultProfileId')
@@ -286,7 +358,7 @@ def workspace_catalog(saved, project, library, inventory):
     return result, issues
 
 
-def remember_assignment(project, section, ids):
+def remember_assignment(project: dict, section: str, ids: dict) -> None:
     saved = project['setupRecords']
     used = {**profile_ids(project), **device_ids(project)}
     kinds = (

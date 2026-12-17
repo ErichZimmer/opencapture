@@ -7,8 +7,25 @@ from tempfile import TemporaryDirectory
 from threading import RLock
 from urllib.parse import quote
 
-from ..user_state import file_digest, regular_file, safe_file_name, state_path
+from ..projects.folders import app_data_root
+from ..user_state import (
+    file_digest,
+    regular_file,
+    safe_file_name,
+    state_path,
+)
 from ..validation import ADAPTER_ID, ProjectError
+from .registry import AdapterRegistry
+
+
+__all__ = [
+    'CTI_FOLDER',
+    'camera_route',
+    'install_cti',
+    'managed_producers',
+    'open_producer',
+    'producer_paths',
+]
 
 CTI_FOLDER = 'adapters/cti'
 _PRODUCER_LOCK = RLock()
@@ -29,11 +46,14 @@ def _load_producer(path):
     with ExitStack() as stack:
         if os.name == 'nt':
             stack.enter_context(os.add_dll_directory(str(path.parent)))
+
         producer = stack.enter_context(Harvester())
         producer.add_file(str(path), check_existence=True)
         producer.update()
         if not producer.has_revised_device_info_list:
-            raise RuntimeError(f'Cannot enumerate devices on {path.name}.')
+            msg = f'Cannot enumerate devices on {path.name}.'
+            raise RuntimeError(msg)
+
         if not producer.device_info_list:
             # Harvester also returns an empty list when the CTI fails to load.
             # An exclusive CTI must be released before the diagnostic open.
@@ -46,9 +66,7 @@ def _load_producer(path):
 
 
 @contextmanager
-def open_producer(path):
-    # Updating a Harvester destroys its live ImageAcquirers. Enumerate
-    # once and keep its system and DLL search path until the last close.
+def open_producer(path: Path):
     with _PRODUCER_LOCK:
         active = _ACTIVE_PRODUCERS.get(path)
         if active is None:
@@ -66,28 +84,53 @@ def open_producer(path):
                 active.resources.close()
 
 
-def camera_route(path, info):
+def camera_route(path: Path, info) -> str:
     parts = (
-        path.parent.name, path.name, info.parent.id_, info.id_,
-        info.vendor.strip(), info.serial_number.strip(),
+        path.parent.name,
+        path.name,
+        info.parent.id_,
+        info.id_,
+        info.vendor.strip(),
+        info.serial_number.strip(),
     )
     if not all(parts):
-        raise ValueError('The camera did not report a stable GenTL identity.')
-    return 'gentl-cti:' + ':'.join(quote(part, safe='') for part in parts)
+        msg = 'The camera did not report a stable GenTL identity.'
+        raise ValueError(msg)
+
+    encoded = ':'.join(quote(part, safe='') for part in parts)
+    return 'gentl-cti:' + encoded
 
 
-def producer_paths(state=None):
+def producer_paths(state=None) -> list[Path]:
+    """
+    Return verified paths to managed GenTL producer ``.cti`` binaries.
+
+    Parameters
+    ----------
+    state : UserState or None, optional
+        Managed application state to inspect. When ``None``, loads the
+        installed user state from the default ``~/.opencapture`` state
+        directory if present.
+
+    Returns
+    -------
+    list of Path
+        Sorted paths to installed ``.cti`` files under ``adapters/cti``.
+
+    Raises
+    ------
+    ProjectError
+        If managed state manifest loading or verification fails, or if the
+        default state directory cannot be resolved.
+    """
     if state is None:
-        from ..projects.folders import app_data_root
-        from .registry import AdapterRegistry
-
         registry = AdapterRegistry.installed(app_data_root())
         state = registry.state if registry else None
 
     return managed_producers(state)
 
 
-def managed_producers(state):
+def managed_producers(state) -> list[Path]:
     if state is None:
         return []
 
@@ -106,9 +149,36 @@ def managed_producers(state):
         ]
 
 
-def install_cti(state, vendor, paths):
+def install_cti(state, vendor: str, paths) -> Path:
+    """
+    Install and hash-index a vendor GenTL CTI bundle into managed app state.
+
+    Parameters
+    ----------
+    state : UserState
+        Managed application state receiving the CTI bundle.
+    vendor : str
+        Lowercase ASCII vendor folder identifier of 1 to 45 characters
+        matching ``[a-z0-9][a-z0-9_-]*`` (for example ``'basler'``).
+    paths : iterable of str or Path
+        Source files to bundle together, including at least one ``.cti``
+        GenTL producer and any sibling runtime libraries.
+
+    Returns
+    -------
+    Path
+        Destination vendor bundle directory inside ``state.root``.
+
+    Raises
+    ------
+    ProjectError
+        If ``vendor`` is invalid, no ``.cti`` file is supplied, any filename
+        is invalid or duplicated, or a different bundle already exists for
+        ``vendor``.
+    """
     if not ADAPTER_ID.fullmatch(vendor):
-        raise ProjectError('Use a lowercase vendor folder name, such as basler.')
+        msg = 'Use a lowercase vendor folder name, such as basler.'
+        raise ProjectError(msg)
 
     sources = [Path(path).expanduser() for path in paths]
     if not any(path.suffix.lower() == '.cti' for path in sources):
@@ -117,14 +187,17 @@ def install_cti(state, vendor, paths):
     names = set()
     for path in sources:
         if not safe_file_name(path.name) or path.name.casefold() in names:
-            message = f'Invalid or duplicate CTI bundle filename: {path.name}.'
-            raise ProjectError(message)
+            msg = f'Invalid or duplicate CTI bundle filename: {path.name}.'
+            raise ProjectError(msg)
 
         regular_file(path)
         names.add(path.name.casefold())
 
     folder = f'{CTI_FOLDER}/{vendor}'
-    with TemporaryDirectory(dir=state.root.parent, prefix='opencapture-cti-') as stage:
+    with TemporaryDirectory(
+        dir=state.root.parent,
+        prefix='opencapture-cti-',
+    ) as stage:
         bundle = Path(stage) / vendor
         bundle.mkdir()
         digests = {}
@@ -139,14 +212,18 @@ def install_cti(state, vendor, paths):
             state.verify()
             destination = state_path(state.root, folder)
             installed = {
-                file: digest for file, digest in manifest['files'].items()
+                file: digest
+                for file, digest in manifest['files'].items()
                 if file.startswith(folder + '/')
             }
             if installed == digests:
                 return destination
             if installed:
-                message = f'A different CTI bundle is already installed for {vendor}.'
-                raise ProjectError(message, 409)
+                msg = (
+                    'A different CTI bundle is already installed for '
+                    f'{vendor}.'
+                )
+                raise ProjectError(msg, 409)
 
             destination.parent.mkdir(exist_ok=True)
             if destination.is_dir():

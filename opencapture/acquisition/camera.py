@@ -4,6 +4,11 @@ from ..profiles.definitions import parse_profile_record
 from ..profiles.records import CameraProfile
 
 
+__all__ = [
+    'ResolvedCamera',
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedCamera:
     alias: str
@@ -16,23 +21,23 @@ class ResolvedCamera:
     device_id: str | None = None
     synchronizer_output: int | None = None
     expected_frames: int = 0
-    roi: dict | None = None
+    roi: dict[str, int] | None = None
     gain_db: float = 0
     sensor_binning: bool = False
     shutter_mode: str = 'single'
 
     @property
-    def timing(self):
+    def timing(self) -> dict:
         return self.profile.timing(self.pixel_format)
 
     @property
-    def rate_limit(self):
+    def rate_limit(self) -> int | float:
         if self.shutter_mode == 'single':
             return self.timing['maxFrameRateHz']
         return self.timing['maxPivRateHz']
 
     @classmethod
-    def from_record(cls, record):
+    def from_record(cls, record: dict) -> 'ResolvedCamera':
         return cls(
             alias=record['alias'],
             serial=record['serial'],
@@ -50,7 +55,7 @@ class ResolvedCamera:
             expected_frames=record['expected_frames'],
         )
 
-    def as_record(self):
+    def as_record(self) -> dict:
         record = {
             'alias': self.alias,
             'serial': self.serial,

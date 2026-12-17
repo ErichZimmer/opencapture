@@ -9,37 +9,61 @@ from threading import RLock
 from types import ModuleType
 
 from ..projects.folders import app_data_root
-from ..user_state import MANIFEST, STARTER, UserState, read_regular_file, state_path
+from ..user_state import (
+    MANIFEST,
+    STARTER,
+    UserState,
+    read_regular_file,
+    state_path,
+)
 from ..validation import ADAPTER_ID, ProjectError
 from .camera import CameraAdapter
 from .synchronizer import SynchronizerAdapter
+
+
+__all__ = [
+    'ADAPTER_EXPORTS',
+    'AdapterRegistry',
+    'MODULE_LOCK',
+    'SHIPPED_NAMES',
+    'adapter_code',
+    'adapter_module',
+    'camera_class',
+    'selected_camera',
+    'selected_synchronizer',
+    'synchronizer_class',
+]
 
 ADAPTER_EXPORTS = {
     'genicam': ('camera_adapter',),
     'opensync': ('synchronizer_adapter',),
 }
-SHIPPED_NAMES = {'genicam': 'GenICam', 'opensync': 'OpenSync'}
+SHIPPED_NAMES = {
+    'genicam': 'GenICam',
+    'opensync': 'OpenSync',
+}
 MODULE_LOCK = RLock()
 
 
-def adapter_code(path, source):
+def adapter_code(path: Path, source: bytes):
     try:
         return compile(source, str(path), 'exec', dont_inherit=True)
     except (SyntaxError, ValueError) as error:
-        message = f'Cannot compile adapter {path.name}: {error}'
-        raise ProjectError(message, 409) from error
+        msg = f'Cannot compile adapter {path.name}: {error}'
+        raise ProjectError(msg, 409) from error
 
 
-def adapter_module(identifier, path, source):
+def adapter_module(identifier: str, path: Path, source: bytes) -> ModuleType:
     versioned_source = os.fsencode(path) + b'\0' + source
     version = hashlib.sha256(versioned_source).hexdigest()
     name = f'_opencapture_{identifier}_{version}'
+
     with MODULE_LOCK:
         if name in sys.modules:
             return sys.modules[name]
 
         code = adapter_code(path, source)
-        # Execute the supplied bytes without a second read or a bytecode cache.
+        # Execute the supplied bytes without a second read or bytecode cache.
         module = ModuleType(name)
         module.__file__ = str(path)
         sys.modules[name] = module
@@ -55,8 +79,11 @@ def adapter_module(identifier, path, source):
             synchronizer_class(module)
         except Exception as error:
             sys.modules.pop(name, None)
-            message = f'Cannot load adapter {path.name}: {error}'
-            raise ProjectError(message, 409) from error
+            msg = f'Cannot load adapter {path.name}: {error}'
+            raise ProjectError(msg, 409) from error
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
 
         return module
 
@@ -67,24 +94,56 @@ def _adapter_class(module, export, interface):
         return None
 
     if not isinstance(adapter, type) or not issubclass(adapter, interface):
-        raise ProjectError(f'Export a {interface.__name__} subclass as {export}.')
+        msg = f'Export a {interface.__name__} subclass as {export}.'
+        raise ProjectError(msg)
+
     if inspect.isabstract(adapter):
         missing = ', '.join(sorted(adapter.__abstractmethods__))
         kind = export.removesuffix('_adapter')
-        raise ProjectError(f'The {kind} adapter must implement {missing}.')
+        msg = f'The {kind} adapter must implement {missing}.'
+        raise ProjectError(msg)
 
     return adapter
 
 
-def camera_class(module):
+def camera_class(module: ModuleType) -> type[CameraAdapter] | None:
     return _adapter_class(module, 'camera_adapter', CameraAdapter)
 
 
-def synchronizer_class(module):
-    return _adapter_class(module, 'synchronizer_adapter', SynchronizerAdapter)
+def synchronizer_class(
+    module: ModuleType,
+) -> type[SynchronizerAdapter] | None:
+    return _adapter_class(
+        module,
+        'synchronizer_adapter',
+        SynchronizerAdapter,
+    )
 
 
-def selected_camera(identifier, registry=None):
+def selected_camera(identifier: str, registry=None):
+    """
+    Return a zero-argument factory for the registered camera adapter.
+
+    Parameters
+    ----------
+    identifier : str
+        Adapter identifier from a camera profile (for example ``'genicam'``).
+    registry : AdapterRegistry or None, optional
+        Registry to query. Defaults to ``AdapterRegistry.available`` for
+        the default ``~/.opencapture`` state directory.
+
+    Returns
+    -------
+    callable
+        Zero-argument factory instantiating the camera adapter (binding
+        ``registry.state`` via ``from_state`` when defined).
+
+    Raises
+    ------
+    ProjectError
+        If ``identifier`` is not registered or does not implement
+        ``CameraAdapter``.
+    """
     if registry is None:
         registry = AdapterRegistry.available(app_data_root())
 
@@ -93,7 +152,32 @@ def selected_camera(identifier, registry=None):
     return partial(factory, registry.state) if factory else driver
 
 
-def selected_synchronizer(identifier, registry=None):
+def selected_synchronizer(
+    identifier: str,
+    registry=None,
+) -> type[SynchronizerAdapter]:
+    """
+    Return the concrete ``SynchronizerAdapter`` subclass for ``identifier``.
+
+    Parameters
+    ----------
+    identifier : str
+        Adapter identifier from a synchronizer profile.
+    registry : AdapterRegistry or None, optional
+        Registry to query. Defaults to ``AdapterRegistry.available`` for
+        the default ``~/.opencapture`` state directory.
+
+    Returns
+    -------
+    type of SynchronizerAdapter
+        Concrete ``SynchronizerAdapter`` subclass.
+
+    Raises
+    ------
+    ProjectError
+        If ``identifier`` is not registered or does not implement
+        ``SynchronizerAdapter``.
+    """
     if registry is None:
         registry = AdapterRegistry.available(app_data_root())
 
@@ -101,20 +185,73 @@ def selected_synchronizer(identifier, registry=None):
 
 
 class AdapterRegistry:
-    def __init__(self, state):
+    """
+    Manage hash-verified camera and synchronizer adapter modules.
+
+    Parameters
+    ----------
+    state : UserState
+        Managed application state storing the adapter manifest and files.
+
+    Attributes
+    ----------
+    state : UserState
+        Backing managed state store.
+    """
+
+    def __init__(self, state: UserState) -> None:
         self.state = state
 
     @classmethod
-    def installed(cls, state_root):
+    def installed(cls, state_root: Path) -> 'AdapterRegistry | None':
+        """
+        Open an existing registry at ``state_root`` without initializing it.
+
+        Parameters
+        ----------
+        state_root : Path
+            Path to the user app-data directory.
+
+        Returns
+        -------
+        AdapterRegistry or None
+            Registry backed by ``state_root`` if its manifest exists, else
+            ``None``.
+        """
         if (state_root / MANIFEST).exists():
             return cls(UserState(state_root, initialize=False))
         return None
 
     @classmethod
-    def available(cls, state_root):
-        return cls.installed(state_root) or cls(UserState(STARTER, initialize=False))
+    def available(cls, state_root: Path) -> 'AdapterRegistry':
+        """
+        Return the installed registry or fall back to the starter defaults.
 
-    def catalog(self):
+        Parameters
+        ----------
+        state_root : Path
+            Path to the user app-data directory.
+
+        Returns
+        -------
+        AdapterRegistry
+            Installed user registry if present, otherwise a read-only
+            registry backed by the shipped starter defaults.
+        """
+        installed = cls.installed(state_root)
+        if installed is not None:
+            return installed
+        return cls(UserState(STARTER, initialize=False))
+
+    def catalog(self) -> dict:
+        """
+        Return the current adapter revision and sorted adapter metadata list.
+
+        Returns
+        -------
+        dict
+            Mapping with keys ``'revision'`` and ``'adapters'``.
+        """
         with self.state.lock:
             return self._catalog(self.state.manifest())
 
@@ -127,11 +264,13 @@ class AdapterRegistry:
             if name is None:
                 name = SHIPPED_NAMES.get(identifier, identifier)
 
-            records.append({
-                'id': identifier,
-                'name': name,
-                'path': str(state_path(self.state.root, file)),
-            })
+            records.append(
+                {
+                    'id': identifier,
+                    'name': name,
+                    'path': str(state_path(self.state.root, file)),
+                }
+            )
 
         records.sort(key=lambda record: record['name'].casefold())
         return {
@@ -139,38 +278,111 @@ class AdapterRegistry:
             'adapters': records,
         }
 
-    def load(self, identifier):
+    def load(self, identifier: str) -> ModuleType:
+        """
+        Verify integrity and execute the registered adapter ``identifier``.
+
+        Parameters
+        ----------
+        identifier : str
+            Adapter identifier indexed in the state manifest.
+
+        Returns
+        -------
+        types.ModuleType
+            Loaded adapter module.
+
+        Raises
+        ------
+        ProjectError
+            If ``identifier`` is missing, tampered, or fails to load.
+        """
         with self.state.lock:
             manifest = self.state.manifest()
             adapter_path = manifest['adapters'].get(identifier)
             if adapter_path is None:
-                raise ProjectError(f'No OpenCapture adapter is indexed for {identifier}.', 409)
+                msg = (
+                    f'No OpenCapture adapter is indexed for {identifier}.'
+                )
+                raise ProjectError(msg, 409)
 
             path, source = self.state.read(manifest, adapter_path)
 
         return adapter_module(identifier, path, source)
 
-    def camera(self, identifier):
+    def camera(self, identifier: str) -> type[CameraAdapter]:
+        """
+        Load and return the ``CameraAdapter`` class for ``identifier``.
+
+        Parameters
+        ----------
+        identifier : str
+            Registered adapter identifier.
+
+        Returns
+        -------
+        type of CameraAdapter
+            Concrete ``CameraAdapter`` subclass.
+
+        Raises
+        ------
+        ProjectError
+            If the adapter does not export a concrete ``CameraAdapter``.
+        """
         adapter = camera_class(self.load(identifier))
         if adapter is None:
-            raise ProjectError(f'Adapter {identifier!r} does not implement CameraAdapter.')
+            msg = (
+                f'Adapter {identifier!r} does not implement CameraAdapter.'
+            )
+            raise ProjectError(msg)
 
         return adapter
 
-    def synchronizer(self, identifier):
+    def synchronizer(self, identifier: str) -> type[SynchronizerAdapter]:
+        """
+        Load and return the ``SynchronizerAdapter`` class for ``identifier``.
+
+        Parameters
+        ----------
+        identifier : str
+            Registered adapter identifier.
+
+        Returns
+        -------
+        type of SynchronizerAdapter
+            Concrete ``SynchronizerAdapter`` subclass.
+
+        Raises
+        ------
+        ProjectError
+            If the adapter does not export a concrete
+            ``SynchronizerAdapter``.
+        """
         adapter = synchronizer_class(self.load(identifier))
         if adapter is None:
-            raise ProjectError(f'Adapter {identifier!r} does not implement SynchronizerAdapter.')
+            msg = (
+                f'Adapter {identifier!r} does not implement '
+                'SynchronizerAdapter.'
+            )
+            raise ProjectError(msg)
 
         return adapter
 
-    def save(self, identifier, name, revision, source_path=None):
+    def save(
+        self,
+        identifier: str,
+        name: str,
+        revision: int,
+        source_path: str | Path | None = None,
+    ) -> dict:
         if not ADAPTER_ID.fullmatch(identifier):
             raise ProjectError('Unknown adapter.', 404)
         if type(revision) is not int or revision < 1:
-            raise ProjectError('A valid adapter library revision is required.')
+            msg = 'A valid adapter library revision is required.'
+            raise ProjectError(msg)
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
-            raise ProjectError('Enter an adapter name of up to 120 characters.')
+            msg = 'Enter an adapter name of up to 120 characters.'
+            raise ProjectError(msg)
 
         name = name.strip()
         contents = None
@@ -186,17 +398,27 @@ class AdapterRegistry:
             manifest = self.state.manifest_for_update()
             catalog = self._catalog(manifest)
             if revision != catalog['revision']:
-                message = 'Another save changed the adapter library. Reopen Manage Adapters.'
-                raise ProjectError(message, 409)
+                msg = (
+                    'Another save changed the adapter library. '
+                    'Reopen Manage Adapters.'
+                )
+                raise ProjectError(msg, 409)
 
             records = catalog['adapters']
-            previous = next((item for item in records if item['id'] == identifier), None)
+            previous = None
+            for item in records:
+                if item['id'] == identifier:
+                    previous = item
+                    break
+
             duplicate = any(
-                item['id'] != identifier and item['name'].casefold() == name.casefold()
+                item['id'] != identifier
+                and item['name'].casefold() == name.casefold()
                 for item in records
             )
             if duplicate:
-                raise ProjectError('An adapter with this name already exists.', 409)
+                msg = 'An adapter with this name already exists.'
+                raise ProjectError(msg, 409)
 
             adapters = manifest['adapters']
             if contents is None:
@@ -216,10 +438,38 @@ class AdapterRegistry:
             manifest['adapterDetails'] = details
             manifest['adapterRevision'] = revision + 1
 
-            self.state.replace(manifest, adapters, identifier, destination, contents)
+            self.state.replace(
+                manifest,
+                adapters,
+                identifier,
+                destination,
+                contents,
+            )
             return self._catalog(manifest)
 
-    def install(self, identifier, source_path):
+    def install(self, identifier: str, source_path: str | Path) -> str:
+        """
+        Validate, execute, and install a Python adapter file under an ID.
+
+        Parameters
+        ----------
+        identifier : str
+            Lowercase ASCII identifier of 1 to 45 characters matching
+            ``[a-z0-9][a-z0-9_-]*``.
+        source_path : str or Path
+            Filesystem path to the Python adapter module to install.
+
+        Returns
+        -------
+        str
+            State-relative file path assigned to ``identifier``.
+
+        Raises
+        ------
+        ProjectError
+            If ``identifier`` is invalid or the adapter fails to compile or
+            load.
+        """
         if not ADAPTER_ID.fullmatch(identifier):
             raise ProjectError('Choose a valid adapter ID.')
 
@@ -231,7 +481,14 @@ class AdapterRegistry:
             manifest = self.state.manifest_for_update()
             adapters = manifest['adapters']
             destination = f'adapters/{identifier}.py'
-            manifest['adapterRevision'] = manifest.get('adapterRevision', 1) + 1
-            self.state.replace(manifest, adapters, identifier, destination, source)
-
+            manifest['adapterRevision'] = (
+                manifest.get('adapterRevision', 1) + 1
+            )
+            self.state.replace(
+                manifest,
+                adapters,
+                identifier,
+                destination,
+                source,
+            )
             return adapters[identifier]

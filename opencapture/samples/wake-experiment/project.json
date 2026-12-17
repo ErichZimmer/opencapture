@@ -42,8 +42,8 @@
   "setupVersion": 2,
   "acquisition": {
     "interframeUs": null,
-    "diodePulseDurationUs": null,
-    "pulseEnergyPercent": 25,
+    "diodePulseDurationUs": 20,
+    "pulseEnergyPercent": 20,
     "sampleCount": 5,
     "triggerMode": "free",
     "repetitionFrequencyHz": 1,
@@ -56,6 +56,18 @@
     "keepIncompleteCapture": false,
     "saveTiffs": true,
     "sendLive": false
+  },
+  "preferences": {
+    "showFrameFilename": false,
+    "autoscaleImages": false
+  },
+  "calibration": {
+    "timing": "timed",
+    "retain": true,
+    "rateHz": 1,
+    "z": null,
+    "units": "mm",
+    "camera": null
   },
   "setupRecords": {
     "devices": [
@@ -123,6 +135,8 @@
       {
         "id": "camera-a2a1920-160umbas",
         "name": "a2A1920-160umBAS",
+        "resolutionX": 1920,
+        "resolutionY": 1200,
         "bitDepths": [
           "Mono8",
           "Mono12"

@@ -1,5 +1,5 @@
-import time
 from contextlib import ExitStack
+from time import monotonic, sleep
 
 from PIL import Image
 
@@ -9,23 +9,25 @@ from ..validation import ProjectError
 from .rig import SynchronizationLost
 
 
-def camera_wiring(wiring, record):
+__all__ = [
+    'CalibrationCameras',
+    'camera_wiring',
+]
+
+
+def camera_wiring(wiring: dict, record: dict) -> dict:
     wires = wiring['cameras']
-    device = record.get('deviceId')
-    if device in wires:
-        return wires[device]
+    device = record['deviceId']
+    if device not in wires:
+        serial = record['serial']
+        msg = f'No calibration wiring for camera {serial}.'
+        raise ProjectError(msg)
 
-    serial = record['serial']
-    if serial not in wires:
-        raise ProjectError(f'No calibration wiring for camera {serial}.')
-
-    return wires[serial]
+    return wires[device]
 
 
 class CalibrationCameras:
-    restores_camera_settings_on_close = True
-
-    def __init__(self, wiring, assignments, registry):
+    def __init__(self, wiring: dict, assignments: dict, registry) -> None:
         self.wiring = wiring
         self.assignments = assignments
         self.registry = registry
@@ -35,10 +37,13 @@ class CalibrationCameras:
         self.pending = {}
         self.drained = set()
         self.epoch = 0
+        self.expected = 0
+        self.transfer_timeout = 0.0
+        self.next_counter_check = 0.0
         self.deadline = None
         self.finishing = False
 
-    def open(self, cameras):
+    def open(self, cameras: list[dict]) -> None:
         for record in cameras:
             device = record['deviceId']
             assignment = self.assignments[device]
@@ -50,13 +55,19 @@ class CalibrationCameras:
             self.sessions[device] = session
             adapter.configure_output(assignment)
 
-    def exposures(self):
-        return {key: adapter.exposure_us for key, adapter in self.adapters.items()}
+    def exposures(self) -> dict:
+        return {
+            key: adapter.exposure_us
+            for key, adapter in self.adapters.items()
+        }
 
-    def exposure_limits(self):
-        return {key: adapter.exposure_limits for key, adapter in self.adapters.items()}
+    def exposure_limits(self) -> dict:
+        return {
+            key: adapter.exposure_limits
+            for key, adapter in self.adapters.items()
+        }
 
-    def set_exposures(self, values):
+    def set_exposures(self, values: dict) -> None:
         with ExitStack() as rollback:
             for device, value in values.items():
                 adapter = self.adapters[device]
@@ -65,20 +76,26 @@ class CalibrationCameras:
 
             rollback.pop_all()
 
-    def preview(self, device):
+    def preview(self, device: str):
         return self.adapters[device].preview()
 
-    def arm(self, cameras):
+    def arm(self, cameras: list[dict]) -> None:
         self.epoch += 1
         self.expected = 1
         self.finishing = False
-        self.transfer_timeout = 1 + max(self.exposures().values()) / 1_000_000
+        max_exposure_us = max(self.exposures().values())
+        self.transfer_timeout = 1 + max_exposure_us / 1_000_000
+
         for record in cameras:
             device = record['deviceId']
             line = camera_wiring(self.wiring, record)['input']
             if line is None:
                 serial = record['serial']
-                raise ProjectError(f'Choose Trigger input in the camera profile for {serial}.')
+                msg = (
+                    'Choose Trigger input in the camera profile for '
+                    f'{serial}.'
+                )
+                raise ProjectError(msg)
 
             adapter = self.adapters[device]
             assignment = {
@@ -89,68 +106,88 @@ class CalibrationCameras:
             self.assignments[device] = assignment
             stream = adapter.create_stream(assignment, ('single_exposure',))
             self.streams[device] = stream
-            if (stream.slot, stream.serial) != (record['slot'], record['serial']):
-                raise ProjectError('The calibration stream has the wrong camera identity.')
+
+            expected_identity = (record['slot'], record['serial'])
+            if (stream.slot, stream.serial) != expected_identity:
+                msg = 'The calibration stream has the wrong camera identity.'
+                raise ProjectError(msg)
 
             stream.arm()
-            if len(cameras) > 1 and not getattr(stream, 'identifies_trigger_edges', False):
-                raise ProjectError(
-                    f'{stream.serial} cannot identify common triggers on {line} '
-                    'for multi-camera calibration.'
+            identifies_edges = getattr(
+                stream,
+                'identifies_trigger_edges',
+                False,
+            )
+            if len(cameras) > 1 and not identifies_edges:
+                msg = (
+                    f'{stream.serial} cannot identify common triggers on '
+                    f'{line} for multi-camera calibration.'
                 )
+                raise ProjectError(msg)
 
         for stream in self.streams.values():
             verify = getattr(stream, 'verify_ready', None)
             if verify is not None:
                 verify()
 
-        self.next_counter_check = time.monotonic()
+        self.next_counter_check = monotonic()
 
     def _check_event(self, stream, event):
         if event is StreamEvent.DISCONNECTED:
-            raise RuntimeError(f'Camera {stream.serial} disconnected.')
+            msg = f'Camera {stream.serial} disconnected.'
+            raise RuntimeError(msg)
         if event is not None:
-            message = f'{stream.slot} reported {event.value.replace("_", " ")}.'
-            raise SynchronizationLost(message)
+            label = event.value.replace('_', ' ')
+            msg = f'{stream.slot} reported {label}.'
+            raise SynchronizationLost(msg)
+
+    def _poll_stream(self, device, stream):
+        self._check_event(stream, stream.read_event())
+        if device in self.pending or device in self.drained:
+            return
+
+        packet = stream.read()
+        self._check_event(stream, stream.read_event())
+        if packet is None:
+            return
+
+        if packet is StreamEvent.DRAINED:
+            if not self.finishing:
+                msg = f'{stream.slot} stopped grabbing.'
+                raise RuntimeError(msg)
+            self.drained.add(device)
+            return
+
+        if isinstance(packet, StreamEvent):
+            self._check_event(stream, packet)
+
+        if packet.sample != self.expected or packet.role != 'single_exposure':
+            msg = 'A camera skipped or repeated a trigger.'
+            raise SynchronizationLost(msg)
+
+        assignment = self.assignments[device]
+        try:
+            validate_frame_pixels(
+                packet.pixels,
+                assignment['pixel_format'],
+                assignment.get('roi'),
+            )
+        except ValueError as error:
+            msg = f'{stream.slot}: {error}'
+            raise ValueError(msg) from error
+
+        image = Image.fromarray(packet.pixels)
+        bits = assignment['pixel_format'].removeprefix('Mono')
+        image.info['sensorBits'] = int(bits)
+        self.pending[device] = {
+            'triggerId': f'{self.epoch}/{self.expected}',
+            'exposureUs': assignment['exposure_us'],
+            'image': image,
+        }
 
     def poll_trigger_group(self):
         for device, stream in self.streams.items():
-            self._check_event(stream, stream.read_event())
-            if device in self.pending or device in self.drained:
-                continue
-
-            packet = stream.read()
-            self._check_event(stream, stream.read_event())
-            if packet is None:
-                continue
-            if packet is StreamEvent.DRAINED:
-                if not self.finishing:
-                    raise RuntimeError(f'{stream.slot} stopped grabbing.')
-                self.drained.add(device)
-                continue
-            if isinstance(packet, StreamEvent):
-                self._check_event(stream, packet)
-            if packet.sample != self.expected or packet.role != 'single_exposure':
-                raise SynchronizationLost('A camera skipped or repeated a trigger.')
-
-            assignment = self.assignments[device]
-            try:
-                validate_frame_pixels(
-                    packet.pixels,
-                    assignment['pixel_format'],
-                    assignment.get('roi'),
-                )
-            except ValueError as error:
-                raise ValueError(f'{stream.slot}: {error}') from error
-
-            image = Image.fromarray(packet.pixels)
-            bits = assignment['pixel_format'].removeprefix('Mono')
-            image.info['sensorBits'] = int(bits)
-            self.pending[device] = {
-                'triggerId': f'{self.epoch}/{self.expected}',
-                'exposureUs': assignment['exposure_us'],
-                'image': image,
-            }
+            self._poll_stream(device, stream)
 
         if len(self.pending) == len(self.streams) and self.pending:
             frames, self.pending = self.pending, {}
@@ -160,17 +197,22 @@ class CalibrationCameras:
             return identity, frames
 
         if self.pending and self.drained:
-            raise SynchronizationLost('A final trigger has an incomplete camera group.')
+            msg = 'A final trigger has an incomplete camera group.'
+            raise SynchronizationLost(msg)
 
-        now = time.monotonic()
-        if self.deadline is None and (self.pending or now >= self.next_counter_check):
+        now = monotonic()
+        should_check = self.pending or now >= self.next_counter_check
+        if self.deadline is None and should_check:
             self.next_counter_check = now + 0.1
             if self.pending or self._camera_counted_edge():
                 self.deadline = now + self.transfer_timeout
 
         if self.deadline is not None and now >= self.deadline:
-            message = 'The common trigger did not produce a frame from every camera.'
-            raise SynchronizationLost(message)
+            msg = (
+                'The common trigger did not produce a frame from every '
+                'camera.'
+            )
+            raise SynchronizationLost(msg)
 
         return None
 
@@ -190,7 +232,7 @@ class CalibrationCameras:
         self.streams[device].close()
         del self.streams[device]
 
-    def disarm_and_drain(self):
+    def disarm_and_drain(self) -> None:
         with ExitStack() as cleanup:
             for device in self.streams:
                 cleanup.callback(self._close_stream, device)
@@ -200,8 +242,9 @@ class CalibrationCameras:
         self.deadline = None
 
     def drain_trigger_groups(self):
-        deadline = time.monotonic() + self.transfer_timeout
+        deadline = monotonic() + self.transfer_timeout
         self.finishing = True
+
         for stream in self.streams.values():
             cutoff = getattr(stream, 'stop_accepting_triggers', None)
             if cutoff is not None:
@@ -215,14 +258,15 @@ class CalibrationCameras:
                 finish_by(deadline)
 
         while len(self.drained) < len(self.streams):
-            expired = time.monotonic() >= deadline
+            expired = monotonic() >= deadline
             packet = self.poll_trigger_group()
             if packet is not None:
                 yield packet
             elif len(self.drained) < len(self.streams):
                 if expired:
-                    raise SynchronizationLost('Timed out draining the calibration cameras.')
-                time.sleep(0.002)
+                    msg = 'Timed out draining the calibration cameras.'
+                    raise SynchronizationLost(msg)
+                sleep(0.002)
 
     def _close_session(self, device):
         session = self.sessions.pop(device, None)
@@ -233,7 +277,7 @@ class CalibrationCameras:
 
         del self.adapters[device]
 
-    def close(self):
+    def close(self) -> None:
         try:
             self.disarm_and_drain()
         finally:

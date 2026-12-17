@@ -9,7 +9,7 @@
 <body class="oc-image-page">
     <main>
         <h1>{{ filename }}</h1>
-        <img src="{{ url_for('download_file', identifier=request.view_args.identifier, preview=1, **selection) }}" alt="Preview of {{ filename }}">
+        <img src="{{ url_for('download_file', identifier=request.view_args.identifier, preview=1, autoscale=('1' if autoscale else None), **selection) }}" alt="Preview of {{ filename }}">
         <p><a href="{{ url_for('download_file', identifier=request.view_args.identifier, **selection) }}">Download original TIFF</a></p>
     </main>
 </body>

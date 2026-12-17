@@ -6,8 +6,15 @@ from tempfile import mkdtemp
 
 from PIL import Image
 
+from ..preview import image_encoding_bits
 from ..projects.store import contained_path
 from ..validation import ProjectError
+
+
+__all__ = [
+    'CalibrationDataset',
+    'FRAME_NAME',
+]
 
 FRAME_NAME = re.compile(
     r'(cam(?:[0-9]|1[01]))_cal_([0-9]{5,18})'
@@ -17,13 +24,14 @@ FRAME_NAME = re.compile(
 
 
 def _groups(folder):
-    groups = {}
     if not folder.exists():
         return []
 
     # A saved set keeps its directory identity when moved into history.
     directory = folder.stat()
     set_id = f'{directory.st_dev}:{directory.st_ino}'
+    groups = {}
+
     for path in folder.iterdir():
         match = FRAME_NAME.fullmatch(path.name)
         if not match or not contained_path(folder, path.name).is_file():
@@ -47,11 +55,12 @@ def _groups(folder):
             }
 
         group = groups[number]
-        if (group['z'], group['units']) != (z, units) or any(
+        duplicate_slot = any(
             frame['slot'] == slot for frame in group['frames']
-        ):
-            message = f'Conflicting calibration TIFFs for capture {number}.'
-            raise ProjectError(message)
+        )
+        if (group['z'], group['units']) != (z, units) or duplicate_slot:
+            msg = f'Conflicting calibration TIFFs for capture {number}.'
+            raise ProjectError(msg)
 
         group['frames'].append({
             'slot': slot,
@@ -66,28 +75,37 @@ def _groups(folder):
 
 def _write_frame(path, image):
     # MaxSampleValue preserves the preview scale for sub-16-bit sensors.
-    bits = image.info.get('sensorBits', 8 if image.mode == 'L' else 16)
+    default_bits = 8 if image.mode == 'L' else 16
+    bits = image.info.get('sensorBits', default_bits)
     tags = {281: 2**bits - 1}
     image.save(path, format='TIFF', compression='raw', tiffinfo=tags)
 
     with path.open('rb') as stream, Image.open(stream) as stored:
-        if (
-            stored.format != 'TIFF'
-            or stored.mode not in ('L', 'I;16', 'I;16L')
-            or stored.size != image.size
-            or stored.tobytes() != image.tobytes()
-        ):
-            raise OSError(f'TIFF verification failed for {path.name}.')
+        valid = (
+            stored.format == 'TIFF'
+            and stored.mode in ('L', 'I;16', 'I;16L')
+            and stored.size == image.size
+            and stored.tobytes() == image.tobytes()
+        )
+        if not valid:
+            msg = f'TIFF verification failed for {path.name}.'
+            raise OSError(msg)
 
 
 class CalibrationDataset:
-    def __init__(self, folder):
+    def __init__(self, folder: Path) -> None:
         self.folder = folder
 
-    def groups(self):
+    def groups(self) -> list[dict]:
         return _groups(self.folder)
 
-    def frame(self, number, slot, set_id, selected_path):
+    def frame(
+        self,
+        number: int,
+        slot: str,
+        set_id: str,
+        selected_path: str,
+    ) -> Image.Image:
         for group in self.groups():
             if group['setId'] != set_id or group['number'] != number:
                 continue
@@ -99,14 +117,16 @@ class CalibrationDataset:
                 path = contained_path(self.folder, Path(frame['path']).name)
                 with path.open('rb') as stream, Image.open(stream) as image:
                     original = image.copy()
-                    maximum = image.tag_v2.get(281)
-                    if maximum and maximum[0] > 0:
-                        original.info['sensorBits'] = maximum[0].bit_length()
+                    bits = image_encoding_bits(image)
+                    if bits is not None:
+                        original.info['sensorBits'] = bits
                     return original
 
-        raise ProjectError('The saved calibration set has changed.', 409)
+        msg = 'The saved calibration set has changed.'
+        raise ProjectError(msg, 409)
 
-    def save(self, retained):
+    def save(self, retained) -> list[dict]:
+        retained = tuple(retained)
         if not retained:
             raise ProjectError('Retain at least one group before saving.')
 
@@ -150,6 +170,7 @@ class CalibrationDataset:
 
         history = contained_path(self.folder.parent, 'calibration_history')
         history.mkdir(exist_ok=True)
+
         next_number = 0
         for entry in history.iterdir():
             match = re.fullmatch(r'calibration_([0-9]+)', entry.name)

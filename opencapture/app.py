@@ -1,29 +1,53 @@
 import csv
 import os
 import uuid
-from io import BytesIO
+from collections.abc import Callable
 from pathlib import Path
 
 from filelock import Timeout
-from flask import Flask, jsonify, render_template, request, send_file, url_for
+from flask import (
+    Flask,
+    current_app,
+    jsonify,
+    render_template,
+    request,
+    send_file,
+    url_for,
+)
 from PIL import Image
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from .acquisition.api import acquisition_routes, frame_index, indexed_frame
 from .adapters.discovery import DeviceInventory
-from .adapters.cti import producer_paths
 from .adapters.registry import AdapterRegistry
 from .calibration.api import calibration_routes
 from .calibration.hardware import hardware_rig_factory
 from .calibration.rig import FixtureRig
 from .calibration.service import CalibrationService
 from .host import capture_host_lock, capture_lock_path
+from .preview import (
+    autoscale_flag,
+    encode_preview_png,
+    resolve_preview_bits,
+)
 from .profiles.library import ProfileLibrary
 from .projects.folder_picker import DesktopPicker
-from .projects.folders import browse_directory, child_folders, default_project_root, outside_state
+from .projects.folders import (
+    app_data_root,
+    default_project_root,
+    outside_state,
+)
 from .projects.store import MAX_RECORD_BYTES, ProjectStore
 from .user_state import UserState
 from .validation import ACQUISITION_DEFAULTS, ProjectError, object_fields
+
+
+__all__ = [
+    'BROWSER_TYPES',
+    'create_app',
+    'has_frame_index',
+    'project_payload',
+]
 
 BROWSER_TYPES = {
     '.js': 'text/javascript',
@@ -34,11 +58,16 @@ BROWSER_TYPES = {
 }
 
 
-def project_payload():
+def project_payload() -> object:
     limit = request.max_content_length
-    if request.is_json and request.content_length is None and limit is not None:
-        # Werkzeug stops reading at its limit. Probe one extra byte to distinguish
-        # an exact fit from a truncated stream, then let Flask parse the cached body.
+    is_streamed_json = (
+        request.is_json
+        and request.content_length is None
+        and limit is not None
+    )
+    if is_streamed_json:
+        # Werkzeug stops reading at its limit. Probe one extra byte to tell an
+        # exact fit from a truncated stream, then parse the cached body.
         request.max_content_length = limit + 1
         if len(request.get_data()) > limit:
             raise RequestEntityTooLarge()
@@ -46,7 +75,7 @@ def project_payload():
     return request.get_json()
 
 
-def has_frame_index(directory):
+def has_frame_index(directory: Path) -> bool:
     if not (directory / 'frames.csv').is_file():
         return False
 
@@ -55,107 +84,149 @@ def has_frame_index(directory):
             fields = rows.fieldnames or ()
     except (csv.Error, UnicodeDecodeError):
         return False
+
     return {'path', 'camera_slot', 'acquisition_order'}.issubset(fields)
 
 
-def create_app(
-    project_root=None,
-    *,
-    profile_root=None,
-    demo=False,
-    inventory=None,
-    capture_rig=None,
-    capture_lock=None,
-    user_state=None,
-):
-    app = Flask(__name__)
-    app.config.update(
-        MAX_CONTENT_LENGTH=MAX_RECORD_BYTES,
-        TRUSTED_HOSTS=['localhost', '127.0.0.1', '[::1]'],
+def _send_tiff_stream(stream, filename):
+    try:
+        info = os.fstat(stream.fileno())
+        response = send_file(
+            stream,
+            download_name=filename,
+            as_attachment=True,
+            last_modified=info.st_mtime,
+            etag=f'{info.st_ino}-{info.st_mtime_ns}-{info.st_size}',
+            conditional=False,
+        )
+        response.content_length = info.st_size
+        return response.make_conditional(
+            request,
+            accept_ranges=True,
+            complete_length=info.st_size,
+        )
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _set_response_headers(response):
+    if request.path.startswith('/api/'):
+        response.cache_control.no_store = True
+    elif request.endpoint == 'static' and response.status_code in (200, 206):
+        # Windows file associations can otherwise serve ES modules as
+        # text/plain.
+        media_type = BROWSER_TYPES.get(Path(request.path).suffix.lower())
+        if media_type:
+            response.mimetype = media_type
+
+    return response
+
+
+def _handle_project_error(error):
+    return jsonify(error=str(error)), error.status
+
+
+def _handle_busy_project(_error):
+    return jsonify(error='Project storage is busy. Try again.'), 503
+
+
+def _handle_storage_error(error):
+    current_app.logger.error(
+        'Capture-host project storage error',
+        exc_info=error,
     )
-
-    home_state = (
-        user_state.root if user_state is not None else (Path.home() / '.opencapture').resolve()
+    msg = (
+        'The capture host could not access project storage. '
+        'Check folder permissions and disk space.'
     )
-    default_root = default_project_root(home_state)
-    requested_root = project_root or os.environ.get('OPENCAPTURE_PROJECT_ROOT') or default_root
-    root = outside_state(requested_root, home_state)
+    return jsonify(error=msg), 500
 
-    capture_lock = capture_lock_path(capture_lock, home_state)
 
-    profile_root = profile_root or os.environ.get('OPENCAPTURE_PROFILE_ROOT')
+def _handle_http_error(error):
+    if not request.path.startswith('/api/'):
+        return error
 
-    profile_root = Path(profile_root).expanduser().resolve() if profile_root else None
-    home_profiles = profile_root is None or profile_root == home_state / 'profiles'
+    response = error.get_response()
+    response.data = current_app.json.dumps({'error': error.description})
+    response.content_type = 'application/json'
+    return response
 
-    if not home_profiles and profile_root.is_relative_to(home_state):
-        message = 'Choose a separate profile library outside the OpenCapture app-data folder.'
-        raise ProjectError(message, 409)
 
-    if user_state is None:
-        user_state = UserState(home_state)
-    user_state.verify()
+class _WorkspaceAPI:
+    def __init__(
+        self,
+        *,
+        projects,
+        profiles,
+        picker,
+        inventory,
+        registry,
+        capture_lock,
+        busy_projects,
+    ):
+        self.projects = projects
+        self.profiles = profiles
+        self.picker = picker
+        self.inventory = inventory
+        self.registry = registry
+        self.capture_lock = capture_lock
+        self.busy_projects = busy_projects
 
-    registry = AdapterRegistry(user_state)
-    if inventory is None and not demo:
-        inventory = DeviceInventory(capture_lock, registry)
-    elif isinstance(inventory, DeviceInventory) and inventory.adapters is not None:
-        registry = inventory.adapters
+    def workspace(self):
+        return render_template(
+            'index.html',
+            acquisition_defaults=ACQUISITION_DEFAULTS,
+        )
 
-    profiles = ProfileLibrary(
-        profile_root,
-        state=user_state if home_profiles else None,
-        adapters=registry,
-    )
-    projects = ProjectStore(root, profiles, inventory, demo=demo, user_state=user_state)
-    picker = DesktopPicker()
-    
-    if capture_rig is None:
-        capture_rig = FixtureRig if demo else hardware_rig_factory(registry=registry)
+    def list_projects(self):
+        return jsonify(self.projects.list_projects())
 
-    calibration = CalibrationService(projects, capture_rig, capture_lock)
-    app.register_blueprint(calibration_routes(calibration, project_payload))
-    capture, busy_projects = acquisition_routes(
-        projects, capture_lock, demo, project_payload, registry,
-    )
-    app.register_blueprint(capture)
+    def registered_projects(self):
+        return jsonify(projects=self.projects.registered_projects())
 
-    @app.get('/')
-    def workspace():
-        return render_template('index.html', acquisition_defaults=ACQUISITION_DEFAULTS)
-
-    @app.get('/api/projects')
-    def list_projects():
-        return jsonify(projects.list_projects())
-
-    @app.get('/api/projects/registry/entries')
-    def registered_projects():
-        return jsonify(projects=projects.registered_projects())
-
-    @app.post('/api/projects/remove')
-    def remove_projects():
+    def remove_projects(self):
         body = project_payload()
-        reservation = capture_host_lock(capture_lock)
+        reservation = capture_host_lock(self.capture_lock)
         try:
             reservation.acquire()
         except Timeout as error:
-            message = 'Finish the active capture or camera utility first.'
-            raise ProjectError(message, 409) from error
+            msg = 'Finish the active capture or camera utility first.'
+            raise ProjectError(msg, 409) from error
 
         try:
-            return jsonify(projects.remove(body, busy_projects()))
+            return jsonify(self.projects.remove(body, self.busy_projects()))
         finally:
             reservation.release()
 
-    @app.get('/api/folders')
-    def folders():
-        return jsonify(child_folders(projects.root, request.args.get('path', '')))
-
-    @app.post('/api/folders/pick')
-    def open_folder_picker():
+    def create_project(self):
         body = project_payload()
-        # Accept the former path field from clients that have not refreshed yet.
-        object_fields(body, ('id', 'purpose', 'initial'))
+        workspace, created = self.projects.create(body)
+        status = 201 if created else 200
+        return jsonify(workspace), status
+
+    def open_project_directory(self):
+        body = project_payload()
+        object_fields(body, ('path',), ('path',))
+        return jsonify(self.projects.open_directory(body['path']))
+
+    def load_project(self, identifier):
+        return jsonify(self.projects.load(identifier))
+
+    def project_devices(self, identifier):
+        if self.inventory is not None:
+            self.inventory.snapshot(refresh=True)
+
+        return jsonify(self.projects.load(identifier))
+
+    def update_project(self, identifier, section):
+        body = project_payload()
+        workspace = self.projects.update(identifier, section, body)
+        return jsonify(workspace)
+
+    def open_folder_picker(self):
+        body = project_payload()
+        object_fields(body, ('id', 'purpose'))
 
         purpose = body.get('purpose', 'parent')
         if purpose not in ('parent', 'load', 'adapter'):
@@ -171,127 +242,99 @@ def create_app(
         try:
             home = Path.home()
             if not home.is_absolute() or not home.is_dir():
-                raise OSError("The capture host user's home directory is unavailable.")
-            picker_id = picker.start(home, token, purpose)
+                msg = "The capture host user's home directory is unavailable."
+                raise OSError(msg)
+            picker_id = self.picker.start(home, token, purpose)
         except (OSError, RuntimeError) as error:
-            app.logger.warning('Cannot open the capture-host picker: %s', error)
-            message = 'The desktop picker is unavailable on the capture host.'
-            raise ProjectError(message, 503) from error
+            current_app.logger.warning(
+                'Cannot open the capture-host picker: %s',
+                error,
+            )
+            msg = 'The desktop picker is unavailable on the capture host.'
+            raise ProjectError(msg, 503) from error
 
         return jsonify(id=picker_id)
 
-    @app.route('/api/folders/pick/<token>', methods=['GET', 'DELETE'])
-    def desktop_folder_result(token):
+    def desktop_folder_result(self, token):
         if request.method == 'DELETE':
-            picker.cancel(token)
+            self.picker.cancel(token)
             return '', 204
 
         try:
-            result = picker.result(token)
+            result = self.picker.result(token)
         except ProjectError:
             raise
         except (OSError, ValueError) as error:
-            message = 'The desktop picker is unavailable on the capture host.'
-            raise ProjectError(message, 503) from error
+            msg = 'The desktop picker is unavailable on the capture host.'
+            raise ProjectError(msg, 503) from error
 
         purpose = result.pop('purpose', None)
         if purpose == 'parent' and result.get('path'):
-            result['path'] = str(projects.parent(result['path']))
+            result['path'] = str(self.projects.parent(result['path']))
 
         return jsonify(result)
 
-    @app.post('/api/folders/browse')
-    def browse_parent_folders():
-        body = project_payload()
-        object_fields(body, ('path', 'initial'))
+    def list_profiles(self):
+        return jsonify(self.profiles.read())
 
-        return jsonify(browse_directory(projects.root, body))
-
-    @app.get('/api/profiles')
-    def list_profiles():
-        return jsonify(profiles.read())
-
-    @app.route('/api/profiles/<category>/<identifier>', methods=['PUT', 'DELETE'])
-    def change_profile(category, identifier):
+    def change_profile(self, category, identifier):
         body = project_payload()
         delete = request.method == 'DELETE'
-        library = profiles.change(category, identifier, body, delete)
-
+        library = self.profiles.change(category, identifier, body, delete)
         return jsonify(library)
 
-    @app.get('/api/adapters')
-    def adapters():
+    def adapters(self):
+        if self.inventory is None:
+            return jsonify(
+                devices=[],
+                cameraDevices=[],
+                issues=[],
+                producers=[],
+            )
+
         refresh = request.args.get('refresh') == '1'
-        if inventory is None:
-            return jsonify(devices=[], cameraDevices=[], issues=[], producers=[])
-        result = inventory.snapshot(refresh=refresh)
-        if 'producers' not in result:
-            state = registry.state if registry is not None else None
-            producers = [str(path) for path in producer_paths(state)]
-            result = {**result, 'producers': producers}
+        return jsonify(self.inventory.snapshot(refresh=refresh))
 
-        return jsonify(result)
+    def list_managed_adapters(self):
+        return jsonify(self.registry.catalog())
 
-    def adapter_library():
-        return registry or AdapterRegistry(UserState(home_state))
-
-    @app.get('/api/adapters/library')
-    def list_managed_adapters():
-        return jsonify(adapter_library().catalog())
-
-    @app.put('/api/adapters/library/<identifier>')
-    def save_managed_adapter(identifier):
+    def save_managed_adapter(self, identifier):
         body = project_payload()
         required = ('name', 'revision')
         object_fields(body, (*required, 'fileSelection'), required)
 
         token = body.get('fileSelection')
-        source = picker.selected_file(token) if token is not None else None
-        result = adapter_library().save(
+        source = (
+            self.picker.selected_file(token) if token is not None else None
+        )
+        result = self.registry.save(
             identifier,
             body['name'],
             body['revision'],
             source,
         )
-        
+
         if token is not None:
-            picker.cancel(token)
+            self.picker.cancel(token)
 
         return jsonify(result)
 
-    @app.get('/api/projects/<identifier>/devices')
-    def project_devices(identifier):
-        if not demo:
-            inventory.snapshot(refresh=True)
-
-        return jsonify(projects.load(identifier))
-
-    @app.post('/api/projects/open')
-    def open_project_directory():
-        body = project_payload()
-        object_fields(body, ('path',), ('path',))
-        return jsonify(projects.open_directory(body['path']))
-
-    @app.get('/api/projects/<identifier>')
-    def load_project(identifier):
-        return jsonify(projects.load(identifier))
-
-    @app.get('/api/projects/<identifier>/files')
-    def list_files(identifier):
+    def list_files(self, identifier):
         path = request.args.get('path', '')
-        entries = projects.files(identifier, path)
+        entries = self.projects.files(identifier, path)
         run, separator, subfolder = (path + '/').partition('/images/')
-        
+
         if not separator or not run.startswith('images/'):
             return jsonify(entries=entries)
 
-        directory = projects.data_path(identifier, run)
+        directory = self.projects.data_path(identifier, run)
         if not has_frame_index(directory):
             return jsonify(entries=entries)
 
         folders = [entry for entry in entries if entry['directory']]
         images = []
         parent = 'images/' + subfolder
+
         with frame_index(directory) as rows:
             for row in rows:
                 relative = row.get('path') or ''
@@ -312,134 +355,293 @@ def create_app(
         images.sort(key=lambda entry: entry['name'].casefold())
         return jsonify(entries=folders + images)
 
-    @app.get('/api/projects/<identifier>/file')
-    def download_file(identifier):
-        relative = request.args.get('path', '')
-        folder = request.args.get('folder')
-        view = request.args.get('view') == '1'
-        if folder is None:
-            path = projects.data_path(identifier, relative)
-            if not path.is_file() or path.suffix.lower() not in ('.tif', '.tiff'):
-                raise ProjectError('Unknown project image.', 404)
-
-            selection = {'path': relative}
-            if relative.startswith('images/'):
-                root = projects.data_path(identifier, 'images')
-                canonical = path.resolve().relative_to(root).as_posix()
-                run, separator, name = canonical.rpartition('/images/')
-                directory = root / run
-                if separator and has_frame_index(directory):
-                    # The index publishes a TIFF once its write has closed.
-                    _, row = indexed_frame(directory, relative='images/' + name)
-                    selection = {
-                        'folder': 'images/' + run,
-                        'camera': row['camera_slot'],
-                        'order': row['acquisition_order'],
-                    }
-            if view:
-                return render_template('image.html', filename=path.name, selection=selection)
-            stream = path.open('rb')
-        else:
-            directory = projects.data_path(identifier, folder)
+    def _resolve_image_request(self, identifier, relative, folder):
+        if folder is not None:
+            directory = self.projects.data_path(identifier, folder)
             slot = request.args.get('camera')
             order = request.args.get('order')
             path, row = indexed_frame(directory, slot=slot, order=order)
-            slot, order = row['camera_slot'], row['acquisition_order']
-            
-            if view:
-                selection = {'folder': folder, 'camera': slot, 'order': order}
-                return render_template('image.html', filename=path.name, selection=selection)
+            slot = row['camera_slot']
+            order = row['acquisition_order']
+            selection = {'folder': folder, 'camera': slot, 'order': order}
+            return path, slot, selection, directory
 
-            try:
-                stream = path.open('rb')
-            except FileNotFoundError:
-                # Confirmation may have replaced the provisional name
-                # between reading its index row and opening the file.
-                path, _ = indexed_frame(directory, slot=slot, order=order)
-                stream = path.open('rb')
+        path = self.projects.data_path(identifier, relative)
+        if not path.is_file() or path.suffix.lower() not in ('.tif', '.tiff'):
+            raise ProjectError('Unknown project image.', 404)
 
-        if request.args.get('preview') == '1':
-            with stream, Image.open(stream) as image:
-                image.thumbnail((1280, 960))
-                encoded = BytesIO()
-                image.save(encoded, format='PNG')
-            encoded.seek(0)
-            return send_file(encoded, mimetype='image/png')
+        slot = None
+        selection = {'path': relative}
+        if relative.startswith('images/'):
+            root = self.projects.data_path(identifier, 'images')
+            canonical = path.resolve().relative_to(root).as_posix()
+            run, separator, name = canonical.rpartition('/images/')
+            run_directory = root / run
+            if separator and has_frame_index(run_directory):
+                # The index publishes a TIFF once its write has closed.
+                _, row = indexed_frame(
+                    run_directory,
+                    relative='images/' + name,
+                )
+                slot = row['camera_slot']
+                selection = {
+                    'folder': 'images/' + run,
+                    'camera': slot,
+                    'order': row['acquisition_order'],
+                }
+
+        return path, slot, selection, None
+
+    def _open_image_stream(self, path, directory, slot, order):
+        if directory is None:
+            return path, path.open('rb')
 
         try:
-            info = os.fstat(stream.fileno())
-            response = send_file(
-                stream,
-                download_name=path.name,
-                as_attachment=True,
-                last_modified=info.st_mtime,
-                etag=f'{info.st_ino}-{info.st_mtime_ns}-{info.st_size}',
-                conditional=False,
-            )
-            response.content_length = info.st_size
-            return response.make_conditional(
-                request,
-                accept_ranges=True,
-                complete_length=info.st_size,
-            )
-        except BaseException:
-            stream.close()
-            raise
+            return path, path.open('rb')
+        except FileNotFoundError:
+            # Confirmation may have replaced the provisional name between
+            # reading its index row and opening the file.
+            path, _ = indexed_frame(directory, slot=slot, order=order)
+            return path, path.open('rb')
 
-    @app.post('/api/projects')
-    def create_project():
-        body = project_payload()
-        workspace, created = projects.create(body)
-        status = 201 if created else 200
+    def download_file(self, identifier):
+        relative = request.args.get('path', '')
+        folder = request.args.get('folder')
+        view = request.args.get('view') == '1'
+        autoscale = autoscale_flag(request.args)
 
-        return jsonify(workspace), status
-
-    @app.put('/api/projects/<identifier>/<section>')
-    def update_project(identifier, section):
-        body = project_payload()
-        workspace = projects.update(identifier, section, body)
-
-        return jsonify(workspace)
-
-    @app.after_request
-    def set_response_headers(response):
-        if request.path.startswith('/api/'):
-            response.cache_control.no_store = True
-        elif request.endpoint == 'static' and response.status_code in (200, 206):
-            # Windows file associations can otherwise serve ES modules as text/plain.
-            media_type = BROWSER_TYPES.get(Path(request.path).suffix.lower())
-            if media_type:
-                response.mimetype = media_type
-
-        return response
-
-    @app.errorhandler(ProjectError)
-    def project_error(error):
-        return jsonify(error=str(error)), error.status
-
-    @app.errorhandler(Timeout)
-    def busy_project(_error):
-        return jsonify(error='Project storage is busy. Try again.'), 503
-
-    @app.errorhandler(OSError)
-    def storage_error(error):
-        app.logger.error('Capture-host project storage error', exc_info=error)
-        message = (
-            'The capture host could not access project storage. '
-            'Check folder permissions and disk space.'
+        path, slot, selection, directory = self._resolve_image_request(
+            identifier,
+            relative,
+            folder,
         )
+        if view:
+            return render_template(
+                'image.html',
+                filename=path.name,
+                selection=selection,
+                autoscale=autoscale,
+            )
 
-        return jsonify(error=message), 500
+        path, stream = self._open_image_stream(
+            path,
+            directory,
+            slot,
+            selection.get('order'),
+        )
+        if request.args.get('preview') == '1':
+            with stream, Image.open(stream) as image:
+                bits = resolve_preview_bits(
+                    image,
+                    self.projects,
+                    identifier,
+                    slot=slot,
+                    relative_path=relative or path.name,
+                )
+                encoded = encode_preview_png(
+                    image,
+                    sensor_bits=bits,
+                    autoscale=autoscale,
+                    max_size=(1280, 960),
+                )
 
-    @app.errorhandler(HTTPException)
-    def http_error(error):
-        if not request.path.startswith('/api/'):
-            return error
+            return send_file(encoded, mimetype='image/png')
 
-        response = error.get_response()
-        response.data = app.json.dumps({'error': error.description})
-        response.content_type = 'application/json'
+        return _send_tiff_stream(stream, path.name)
 
-        return response
+
+def _register_workspace_routes(app, handlers):
+    routes = (
+        ('/', handlers.workspace, ['GET']),
+        ('/api/projects', handlers.list_projects, ['GET']),
+        ('/api/projects', handlers.create_project, ['POST']),
+        (
+            '/api/projects/registry/entries',
+            handlers.registered_projects,
+            ['GET'],
+        ),
+        ('/api/projects/remove', handlers.remove_projects, ['POST']),
+        ('/api/projects/open', handlers.open_project_directory, ['POST']),
+        ('/api/projects/<identifier>', handlers.load_project, ['GET']),
+        (
+            '/api/projects/<identifier>/devices',
+            handlers.project_devices,
+            ['GET'],
+        ),
+        (
+            '/api/projects/<identifier>/<section>',
+            handlers.update_project,
+            ['PUT'],
+        ),
+        (
+            '/api/projects/<identifier>/files',
+            handlers.list_files,
+            ['GET'],
+        ),
+        (
+            '/api/projects/<identifier>/file',
+            handlers.download_file,
+            ['GET'],
+        ),
+        ('/api/folders/pick', handlers.open_folder_picker, ['POST']),
+        (
+            '/api/folders/pick/<token>',
+            handlers.desktop_folder_result,
+            ['GET', 'DELETE'],
+        ),
+        ('/api/profiles', handlers.list_profiles, ['GET']),
+        (
+            '/api/profiles/<category>/<identifier>',
+            handlers.change_profile,
+            ['PUT', 'DELETE'],
+        ),
+        ('/api/adapters', handlers.adapters, ['GET']),
+        ('/api/adapters/library', handlers.list_managed_adapters, ['GET']),
+        (
+            '/api/adapters/library/<identifier>',
+            handlers.save_managed_adapter,
+            ['PUT'],
+        ),
+    )
+    for rule, view_func, methods in routes:
+        app.add_url_rule(rule, view_func=view_func, methods=methods)
+
+
+def create_app(
+    root: str | Path | None = None,
+    *,
+    capture_rig: Callable | None = None,
+    demo: bool = False,
+    user_state: UserState | None = None,
+) -> Flask:
+    """
+    Create and configure the local Flask workspace application.
+
+    Wires project storage, equipment profile management, hardware adapter
+    discovery, calibration endpoints, finite acquisition routes, and local
+    error and header handling into one Flask instance suitable for
+    ``opencapture serve``.
+
+    Environment overrides ``OPENCAPTURE_PROJECT_ROOT``,
+    ``OPENCAPTURE_PROFILE_ROOT``, and ``OPENCAPTURE_HOST_LOCK`` are applied
+    when present.
+
+    Parameters
+    ----------
+    root : str or Path or None, optional
+        Default directory for new project folders. Falls back to
+        ``OPENCAPTURE_PROJECT_ROOT`` and then ``~/PIV Experiments``.
+    capture_rig : callable or None, optional
+        Calibration capture rig factory. Defaults to a deterministic
+        simulated rig in demo mode, or host hardware calibration otherwise.
+    demo : bool, optional
+        When ``True``, serve captures and calibration against deterministic
+        simulated devices instead of host hardware.
+    user_state : UserState or None, optional
+        Verified local app-data state manager. Created under
+        ``~/.opencapture`` when omitted.
+
+    Returns
+    -------
+    flask.Flask
+        Configured local Flask application restricted to loopback hosts.
+
+    Raises
+    ------
+    ProjectError
+        If ``root`` or ``OPENCAPTURE_PROFILE_ROOT`` overlaps the managed
+        app-data directory, or if ``user_state.verify()`` reports integrity
+        errors.
+    """
+    app = Flask(__name__)
+    app.config.update(
+        MAX_CONTENT_LENGTH=MAX_RECORD_BYTES,
+        TRUSTED_HOSTS=['localhost', '127.0.0.1', '[::1]'],
+    )
+
+    if user_state is not None:
+        home_state = user_state.root
+    else:
+        home_state = app_data_root()
+
+    default_root = default_project_root(home_state)
+    requested_root = (
+        root
+        or os.environ.get('OPENCAPTURE_PROJECT_ROOT')
+        or default_root
+    )
+    project_root = outside_state(requested_root, home_state)
+    lock_path = capture_lock_path(None, home_state)
+
+    profile_env = os.environ.get('OPENCAPTURE_PROFILE_ROOT')
+    resolved_profiles = (
+        Path(profile_env).expanduser().resolve() if profile_env else None
+    )
+    home_profiles = (
+        resolved_profiles is None
+        or resolved_profiles == home_state / 'profiles'
+    )
+
+    if not home_profiles and resolved_profiles.is_relative_to(home_state):
+        msg = (
+            'Choose a separate profile library outside '
+            'the OpenCapture app-data folder.'
+        )
+        raise ProjectError(msg, 409)
+
+    if user_state is None:
+        user_state = UserState(home_state)
+    user_state.verify()
+
+    registry = AdapterRegistry(user_state)
+    inventory = None if demo else DeviceInventory(lock_path, registry)
+
+    profiles = ProfileLibrary(
+        resolved_profiles,
+        state=user_state if home_profiles else None,
+        adapters=registry,
+    )
+    projects = ProjectStore(
+        project_root,
+        profiles,
+        inventory,
+        demo=demo,
+        user_state=user_state,
+    )
+    picker = DesktopPicker()
+
+    if capture_rig is None:
+        if demo:
+            capture_rig = FixtureRig
+        else:
+            capture_rig = hardware_rig_factory(registry=registry)
+
+    calibration = CalibrationService(projects, capture_rig, lock_path)
+    app.register_blueprint(calibration_routes(calibration, project_payload))
+
+    capture, busy_projects = acquisition_routes(
+        projects,
+        lock_path,
+        demo,
+        project_payload,
+        registry,
+    )
+    app.register_blueprint(capture)
+
+    handlers = _WorkspaceAPI(
+        projects=projects,
+        profiles=profiles,
+        picker=picker,
+        inventory=inventory,
+        registry=registry,
+        capture_lock=lock_path,
+        busy_projects=busy_projects,
+    )
+    _register_workspace_routes(app, handlers)
+    app.after_request(_set_response_headers)
+    app.register_error_handler(ProjectError, _handle_project_error)
+    app.register_error_handler(Timeout, _handle_busy_project)
+    app.register_error_handler(OSError, _handle_storage_error)
+    app.register_error_handler(HTTPException, _handle_http_error)
 
     return app

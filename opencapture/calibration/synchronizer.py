@@ -1,4 +1,4 @@
-import time
+from time import monotonic, sleep
 
 from ..acquisition.controller import QUIESCENT
 from ..acquisition.sequence import camera_only_plan, synchronizer_config
@@ -7,13 +7,24 @@ from ..validation import ProjectError, saved_synchronizer_selector
 from .cameras import camera_wiring
 
 
+__all__ = [
+    'CalibrationSynchronizer',
+]
+
+
 class CalibrationSynchronizer:
-    def __init__(self, wiring, catalog, registry=None, *, assignments=None):
+    def __init__(
+        self,
+        wiring: dict,
+        catalog: dict,
+        registry,
+        assignments: dict,
+    ) -> None:
         self.wiring = wiring
         fallback = wiring['pulseWidthUs']
         self.widths = {
             device: row['profile'].get('triggerTtlWidthUs', fallback)
-            for device, row in (assignments or {}).items()
+            for device, row in assignments.items()
         }
         self.max_width = max(self.widths.values(), default=fallback)
 
@@ -23,7 +34,7 @@ class CalibrationSynchronizer:
         self.capture = None
         self.connection = None
 
-    def open(self, assignment):
+    def open(self, assignment: dict) -> None:
         device = self.devices.get(assignment['deviceId'])
         if device is None:
             raise ProjectError('Assign a synchronizer to this project.')
@@ -40,28 +51,37 @@ class CalibrationSynchronizer:
         connection = self.capture.open(selector)
         connection.__enter__()
         self.connection = connection
-        identity = getattr(self.capture, 'identity', selector)
+
+        identity = self.capture.identity or selector
         if expected is not None and identity != expected:
-            raise RuntimeError('Synchronizer identity differs from host wiring.')
+            msg = 'Synchronizer identity differs from host wiring.'
+            raise RuntimeError(msg)
         if self.capture.status() not in QUIESCENT:
-            raise RuntimeError('The synchronizer must be idle before calibration.')
+            msg = 'The synchronizer must be idle before calibration.'
+            raise RuntimeError(msg)
 
         self.features = self.capture.capabilities(self.wiring)
 
     @property
-    def supports_trigger(self):
+    def supports_trigger(self) -> bool:
         return self.features.software_trigger
 
-    def rate_limits(self):
+    def rate_limits(self) -> tuple[float, float]:
         maximum = 1_000_000 / (self.max_width + 1)
         if self.features.max_rate_hz is not None:
             maximum = min(maximum, self.features.max_rate_hz)
 
         return self.features.min_rate_hz or 0, maximum
 
-    def prepare_camera_triggers(self, cameras, mode, rate):
+    def prepare_camera_triggers(
+        self,
+        cameras: list[dict],
+        mode: str,
+        rate: float | None,
+    ) -> None:
         if 'software' not in self.features.start_modes:
-            raise ProjectError('Calibration requires synchronizer software start.')
+            msg = 'Calibration requires synchronizer software start.'
+            raise ProjectError(msg)
 
         assignments = self.assignment['outputs']
         functions = {'camera-' + camera['slot'][3:] for camera in cameras}
@@ -71,22 +91,24 @@ class CalibrationSynchronizer:
             channel = camera_wiring(self.wiring, camera)['output']
             if channel is None:
                 slot = camera['slot']
-                raise ProjectError(f'Assign a synchronizer output for {slot}.')
-            routed_to = assignments[channel - 1] if channel <= len(assignments) else None
-            if routed_to not in functions:
-                raise ProjectError('A wired output has no participating camera.')
+                msg = f'Assign a synchronizer output for {slot}.'
+                raise ProjectError(msg)
 
-            width = self.widths.get(
-                camera.get('deviceId'),
-                self.wiring['pulseWidthUs'],
+            routed_to = (
+                assignments[channel - 1]
+                if channel <= len(assignments)
+                else None
             )
-            routed.append(
-                {
-                    'profile': {'triggerTtlWidthUs': width},
-                    'opensync_output': channel,
-                    'trigger_edge': 'rising',
-                }
-            )
+            if routed_to not in functions:
+                msg = 'A wired output has no participating camera.'
+                raise ProjectError(msg)
+
+            width = self.widths[camera['deviceId']]
+            routed.append({
+                'profile': {'triggerTtlWidthUs': width},
+                'opensync_output': channel,
+                'trigger_edge': 'rising',
+            })
 
         plan = camera_only_plan(
             routed,
@@ -98,7 +120,10 @@ class CalibrationSynchronizer:
             self.profiles[self.assignment['profileId']],
         )
         signals = plan['synchronizer']
-        if 'outputLevel' not in self.wiring and 'outputLevels' in self.assignment:
+        if (
+            'outputLevel' not in self.wiring
+            and 'outputLevels' in self.assignment
+        ):
             signals['output_levels'] = self.assignment['outputLevels']
 
         for kind in ('trigger', 'gate'):
@@ -109,48 +134,53 @@ class CalibrationSynchronizer:
         clock, pulses = synchronizer_config(plan)
         self.capture.load(clock, pulses)
 
-    def start(self):
+    def start(self) -> None:
         self.capture.arm()
         self.capture.start()
-        deadline = time.monotonic() + 3
+        deadline = monotonic() + 3
 
-        while time.monotonic() < deadline:
+        while monotonic() < deadline:
             status = self.capture.status()
             if status == 'RUNNING':
-                self.next_status = time.monotonic() + 0.5
+                self.next_status = monotonic() + 0.5
                 return
             if status not in ('ARMING', 'IDLE'):
-                raise RuntimeError(f'Calibration could not start. Device reported {status}.')
+                msg = (
+                    'Calibration could not start. Device reported '
+                    f'{status}.'
+                )
+                raise RuntimeError(msg)
 
-            time.sleep(0.015)
+            sleep(0.015)
 
         raise RuntimeError('Synchronizer did not confirm sequence start.')
 
-    def trigger(self):
+    def trigger(self) -> None:
         if not self.supports_trigger:
             raise RuntimeError('The synchronizer has no software trigger.')
 
         self.capture.trigger()
 
-    def check_running(self):
-        if time.monotonic() < self.next_status:
+    def check_running(self) -> None:
+        if monotonic() < self.next_status:
             return
 
-        self.next_status = time.monotonic() + 0.5
+        self.next_status = monotonic() + 0.5
         status = self.capture.status()
         if status != 'RUNNING':
-            raise RuntimeError(f'Synchronizer calibration reported {status}.')
+            msg = f'Synchronizer calibration reported {status}.'
+            raise RuntimeError(msg)
 
-    def stop_and_verify(self):
+    def stop_and_verify(self) -> None:
         if self.capture is not None:
             status = self.capture.stop()
             if status is None:
                 status = self.capture.status()
             if status not in QUIESCENT:
-                message = f'Calibration stop was not confirmed: {status}.'
-                raise RuntimeError(message)
+                msg = f'Calibration stop was not confirmed: {status}.'
+                raise RuntimeError(msg)
 
-    def close(self):
+    def close(self) -> None:
         if self.connection is not None:
             connection, self.connection = self.connection, None
             connection.__exit__(None, None, None)

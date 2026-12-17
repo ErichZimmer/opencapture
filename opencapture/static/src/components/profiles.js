@@ -20,6 +20,12 @@ function numericControl(value, key, placeholder = '—') {
         control.required = true;
     }
 
+    if (key === 'resolutionX' || key === 'resolutionY') {
+        control.min = '1';
+        control.step = '1';
+        control.required = true;
+    }
+
     if (key.endsWith('ExposureUs')) {
         control.min = '1';
         control.step = '1';
@@ -209,6 +215,15 @@ function cameraDetails(profile, adapters) {
 
     const hardware = element('div', 'oc-camera-profile-column');
     hardware.append(
+        section(
+            'Resolution',
+            [
+                ['resolutionX', 'Resolution X (px)'],
+                ['resolutionY', 'Resolution Y (px)']
+            ],
+            profile,
+            'oc-camera-field-rows'
+        ),
         depth,
         binning,
         section(

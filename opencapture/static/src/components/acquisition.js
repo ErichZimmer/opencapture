@@ -1,4 +1,5 @@
 import {request} from '../api.js';
+import {applyAutoscaleParam} from '../preferences.js';
 import {button, element} from './controls.js';
 import {createDialog, showError} from './dialog.js';
 import {showCaptureReview} from './capture-review.js';
@@ -52,7 +53,7 @@ export async function showPiv(trigger) {
     dialog.body.append(form, monitor);
     dialog.footer.append(status, button('Close', dialog.close));
     try {
-        await dialog.show(form.elements.exposure);
+        await dialog.show(form.elements.spacing);
     } catch (error) {
         restoreWorkspace();
         throw error;
@@ -109,7 +110,10 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         image.hidden = !run.image_folder;
         if (run.image_folder) {
             const path = '/api/projects/' + encodeURIComponent(project.id) + '/file';
-            image.href = path + '?view=1&folder=' + encodeURIComponent(run.image_folder);
+            const target = applyAutoscaleParam(
+                new URL(path + '?view=1&folder=' + encodeURIComponent(run.image_folder), location.origin)
+            );
+            image.href = target.pathname + target.search;
         }
     }
 
@@ -467,4 +471,58 @@ export async function showApply(project, start, trigger) {
     dialog.footer.append(close);
     await dialog.show(close);
     return result.ready;
+}
+
+const MODE_LABELS = {
+    double_exposure_ab: 'Double Exposure',
+    single_exposure: 'Single Exposure',
+    autocorrelation: 'Autocorrelation'
+};
+
+function formatRamGb(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes)) {
+        return 'Unavailable';
+    }
+
+    const gb = bytes / (1024 ** 3);
+    const digits = gb === 0 || gb >= 0.01 ? 2 : 4;
+    return gb.toFixed(digits) + ' GB';
+}
+
+export async function confirmCaptureStart(project, trigger) {
+    const summary = await request(capturePath(project) + '/summary');
+    const dialog = await createDialog('Start PIV capture', 'message', trigger);
+
+    const modeLabel = MODE_LABELS[summary.mode] ?? summary.mode;
+    const isPairs = summary.frames_per_sample > 1;
+    const unit = isPairs
+        ? (summary.samples === 1 ? 'pair' : 'pairs')
+        : (summary.samples === 1 ? 'image' : 'images');
+    const imageSummary = summary.samples + ' ' + unit;
+
+    const lines = [
+        'Acquisition mode: ' + modeLabel,
+        'Cameras: ' + summary.camera_count,
+        'Images: ' + imageSummary,
+        'Expected RAM usage: ' + formatRamGb(summary.expected_ram_bytes)
+    ];
+
+    for (const line of lines) {
+        dialog.body.append(element('p', 'oc-message', line));
+    }
+
+    let confirmed = false;
+    const cancel = button('Cancel', dialog.close);
+    const accept = button(
+        'OK',
+        function confirmStart() {
+            confirmed = true;
+            dialog.close();
+        },
+        'oc-button oc-primary'
+    );
+
+    dialog.footer.append(cancel, accept);
+    await dialog.showUntilClosed(accept);
+    return confirmed;
 }

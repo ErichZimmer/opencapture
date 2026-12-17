@@ -9,17 +9,25 @@ import {showProjectEditor} from './components/projects.js';
 import {showRemoveProjects} from './components/remove-projects.js';
 import {showProfiles} from './components/profiles.js';
 import {loadAdapterLibrary, showAdapterLibrary, showDeviceDiscovery} from './components/adapters.js';
-import {resumeSharpnessStops, showSharpness} from './components/sharpness.js';
 import {showPiv} from './components/acquisition.js';
 import {showCalibration} from './components/calibration.js';
 
 let library;
 let snapshot;
 let opening = false;
+let stateWrite = Promise.resolve();
 
 const workspaceElement = document.querySelector('#workspace');
 workspaceElement.inert = true;
-const render = mountWorkspace(workspaceElement, {open: openDialog, saveAcquisition});
+const render = mountWorkspace(
+    workspaceElement,
+    {
+        open: openDialog,
+        saveAcquisition,
+        savePreferences,
+        saveAcquisitionPreference
+    }
+);
 
 const adapterMenu = document.querySelector('#menu-adapters');
 adapterMenu.addEventListener('workspace-menu-opened', refreshAdapterMenu);
@@ -53,6 +61,46 @@ async function selectProject(id) {
     displayProject(workspace);
 }
 
+function queueProjectUpdate(section, buildDraft) {
+    const task = stateWrite.catch(function ignorePrevious() {
+        // A prior failed write should not block subsequent saves.
+    }).then(async function persistSection() {
+        if (!snapshot) {
+            return null;
+        }
+
+        const draft = typeof buildDraft === 'function' ? buildDraft(snapshot.project) : buildDraft;
+        const saved = await saveProjectSection(
+            snapshot.project,
+            section,
+            draft,
+            snapshot.profileRevision
+        );
+        displayProject(saved);
+        return saved.project;
+    });
+
+    stateWrite = task;
+    return task;
+}
+
+function savePreferences(preferences) {
+    return queueProjectUpdate('preferences', preferences);
+}
+
+function saveAcquisitionPreference(patch) {
+    return queueProjectUpdate('acquisition', function mergePreference(project) {
+        return {
+            ...project.acquisition,
+            ...patch
+        };
+    });
+}
+
+function saveCalibration(calibration) {
+    return queueProjectUpdate('calibration', calibration);
+}
+
 async function saveAcquisition(project, acquisition) {
     if (opening) {
         throw new Error('Finish opening the current project window, then save the acquisition settings.');
@@ -60,7 +108,11 @@ async function saveAcquisition(project, acquisition) {
 
     opening = true;
     try {
-        const saved = await saveProjectSection(project, 'acquisition', acquisition);
+        await stateWrite.catch(function ignorePrevious() {
+            // Wait for any in-flight preference write before saving.
+        });
+        const target = snapshot?.project?.id === project.id ? snapshot.project : project;
+        const saved = await saveProjectSection(target, 'acquisition', acquisition);
         displayProject(saved, true);
         return saved.project;
     } finally {
@@ -170,12 +222,16 @@ async function openDialog(name, trigger) {
             return;
         }
 
+        await stateWrite.catch(function ignorePrevious() {
+            // Ensure queued preference writes land before reloading the project.
+        });
+
         const devicePath = '/api/projects/' + encodeURIComponent(snapshot.project.id) + '/devices';
         const assigning = name === 'cameras' || name === 'synchronizer';
         const slot = trigger?.dataset.entry;
         const previous = snapshot;
         const folderSummary = trigger?.closest('#project-tree details')?.querySelector('summary');
-        const current = assigning ? await request(devicePath) : await readProject(snapshot.project.id);
+        let current = assigning ? await request(devicePath) : await readProject(snapshot.project.id);
         displayProject(current);
 
         if (!trigger?.isConnected && folderSummary?.isConnected) {
@@ -184,6 +240,7 @@ async function openDialog(name, trigger) {
 
         async function refreshDevices() {
             const latest = await request('/api/projects/' + encodeURIComponent(current.project.id) + '/devices');
+            current = latest;
             displayProject(latest);
             return latest;
         }
@@ -196,6 +253,7 @@ async function openDialog(name, trigger) {
                 current.profileRevision,
                 selectedIdentities
             );
+            current = saved;
             displayProject(saved);
         }
 
@@ -209,12 +267,10 @@ async function openDialog(name, trigger) {
                 trigger,
                 name === 'notes'
             );
-        } else if (name === 'sharpness') {
-            await showSharpness(current, trigger);
         } else if (name === 'piv') {
             await showPiv(trigger);
         } else if (name === 'calibration') {
-            return await showCalibration(current.project.id, trigger);
+            return await showCalibration(current.project, saveCalibration, trigger);
         } else if (name === 'roi') {
             if (previous.project.revision !== current.project.revision) {
                 throw new Error('The project changed. Select the camera again.');
@@ -234,7 +290,6 @@ async function openDialog(name, trigger) {
 }
 
 async function start() {
-    resumeSharpnessStops();
     library = await listProjects();
 
     const requested = new URL(window.location.href).searchParams.get('project');
