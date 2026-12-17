@@ -46,11 +46,11 @@ jobs:
 
       - name: Install documentation dependencies
         run: |
-          python -m pip install -r docs/docs/requirements.txt
+          python -m pip install -r documents/docs/requirements.txt
 
       - name: Build reference PDF and HTML documentation
         run: |
-          python docs/docs/build_docs.py --html-dir _site
+          python documents/docs/build_docs.py --html-dir _site
           touch _site/.nojekyll
 
       - name: Upload Pages artifact
