@@ -51,6 +51,8 @@ _OPTIONAL_AUTODOC_IMPORTS = (
     "serial.tools",
     "serial.tools.list_ports",
     "flask",
+    "werkzeug",
+    "werkzeug.exceptions",
     "filelock",
     "imageio",
     "imageio.v3",
