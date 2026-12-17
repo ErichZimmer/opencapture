@@ -20,7 +20,7 @@ Each project stores equipment assignments, per-camera settings (`devices/<slot>.
 
 ## Supported hardware
 
-OpenCapture (`0.4.0`) includes bundled equipment profiles for the following laboratory hardware:
+OpenCapture includes bundled equipment profiles for the following laboratory hardware:
 
 | Equipment | Bundled profiles |
 | --- | --- |
@@ -28,7 +28,7 @@ OpenCapture (`0.4.0`) includes bundled equipment profiles for the following labo
 | Synchronizer | [OpenSync](https://github.com/ErichZimmer/OpenSync) |
 | Lasers | `EverGreen 200` (flashlamp), `OpenLDS` (diode) |
 
-Camera acquisition uses the GenICam/GenTL standard via Harvester 1.4.3, supporting additional USB3 Vision and GigE Vision cameras through vendor GenTL producers (`.cti`). Additional camera and synchronizer hardware can be integrated through custom Python adapters managed in the workspace (**Adapters → Manage Adapters…**).
+Camera acquisition uses the GenICam/GenTL supporting additional USB3 Vision and GigE Vision cameras through vendor GenTL producers (`.cti`). Additional camera and synchronizer hardware can be integrated through custom Python adapters managed in the workspace (**Adapters → Manage Adapters…**).
 
 ## Installation
 
@@ -39,7 +39,7 @@ Camera acquisition uses the GenICam/GenTL standard via Harvester 1.4.3, supporti
 
 ### Install from source
 
-OpenCapture `0.4.0` is not yet published on PyPI. Install from a local checkout:
+OpenCapture is not yet published on PyPI. Install from a local checkout:
 
 ```sh
 git clone https://github.com/ErichZimmer/opencapture.git
@@ -66,8 +66,6 @@ To register a local or custom vendor producer bundle into OpenCapture's managed 
 ```sh
 opencapture install-cti <vendor> path/to/producer.cti
 ```
-
-*Platform note:* On macOS, automatic available-RAM capacity checks are not enforced during RAM-buffered captures; monitor host memory usage manually on large runs.
 
 ## Quick start
 
