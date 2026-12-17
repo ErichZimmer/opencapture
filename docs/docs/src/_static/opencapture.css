@@ -1,0 +1,42 @@
+/* Keep the PyData theme's navigation, typography, and light/dark modes. */
+.opencapture-tiles {
+    margin-block: 1.75rem 2.5rem;
+}
+
+.opencapture-tiles .sd-card {
+    border-radius: 0.5rem;
+    border-top: 0.2rem solid var(--pst-color-primary);
+    box-shadow: none !important;
+}
+
+.opencapture-tiles .sd-card-body {
+    padding: 1.4rem;
+}
+
+.opencapture-tiles .sd-card-title {
+    font-size: 1.35rem;
+}
+
+.opencapture-tiles .sd-card-footer {
+    padding: 0.8rem 1.4rem;
+    color: var(--pst-color-primary);
+    background-color: var(--pst-color-surface);
+}
+
+.opencapture-tiles .sd-card:hover,
+.opencapture-tiles .sd-card:focus-within {
+    border-color: var(--pst-color-primary);
+}
+
+.opencapture-hero img {
+    max-width: 100%;
+    height: auto;
+    background-color: rgb(255, 255, 255);
+    border: 1px solid var(--pst-color-border);
+    border-radius: 0.35rem;
+}
+
+/* Placeholder cards have no destination link. */
+.experiment-tiles .sd-card-footer {
+    color: var(--pst-color-text-muted);
+}

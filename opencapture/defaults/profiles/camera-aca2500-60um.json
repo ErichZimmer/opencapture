@@ -1,0 +1,32 @@
+{
+  "type": "camera",
+  "id": "camera-aca2500-60um",
+  "name": "acA2500-60um",
+  "resolutionX": 2592,
+  "resolutionY": 2048,
+  "bitDepths": [
+    "Mono8",
+    "Mono10"
+  ],
+  "minGainDb": 0,
+  "maxGainDb": 12,
+  "sensorBinning": false,
+  "adapter": "genicam",
+  "triggerInput": 1,
+  "triggerTtlWidthUs": 100,
+  "triggerDelayUs": 17,
+  "minExposureUs": 100,
+  "maxExposureUs": 1000000,
+  "defaultExposureUs": 300,
+  "pivShutter": false,
+  "timingByDepth": {
+    "Mono8": {
+      "minInterframeUs": 95,
+      "maxFrameRateHz": 60
+    },
+    "Mono10": {
+      "minInterframeUs": 95,
+      "maxFrameRateHz": 30
+    }
+  }
+}

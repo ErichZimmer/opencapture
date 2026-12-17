@@ -1,0 +1,6 @@
+* text=auto
+opencapture/static/vendor/** -text
+
+opencapture/defaults/** text eol=lf
+
+external/cti/basler/*/* -text

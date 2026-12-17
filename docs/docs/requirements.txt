@@ -1,0 +1,4 @@
+# Tested documentation toolchain matching the OpenSync documentation template.
+Sphinx==8.2.3
+pydata-sphinx-theme==0.21.0
+sphinx-design==0.7.0

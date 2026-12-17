@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "id": "wake-experiment",
+  "revision": 1,
+  "name": "Wake experiment",
+  "projectType": "Planar",
+  "imageLayout": "Single folder",
+  "timeZone": "America/Chicago",
+  "experimentId": "",
+  "operator": "",
+  "notes": "Synthetic single-exposure particle image downstream of a cylinder. The calibration image is a synthetic dot grid.",
+  "cameras": [
+    {
+      "deviceId": "gentl-cti:demo:fixture.cti:USB3:40192001:Basler:40192001",
+      "profileId": "camera-a2a1920-160umbas",
+      "slot": "cam0"
+    }
+  ],
+  "synchronizer": {
+    "deviceId": "opensync:SYNC001",
+    "profileId": "sync-standard",
+    "laserProfileId": "demo-flashlamp",
+    "outputs": [
+      "flashlamp-1",
+      "q-switch-1",
+      "flashlamp-2",
+      "q-switch-2",
+      "camera-0",
+      "unassigned",
+      "unassigned",
+      "unassigned"
+    ],
+    "trigger": "disabled",
+    "gate": "disabled",
+    "registrations": [
+      {
+        "deviceId": "opensync:SYNC001",
+        "profileId": "sync-standard"
+      }
+    ]
+  },
+  "setupVersion": 2,
+  "acquisition": {
+    "interframeUs": null,
+    "diodePulseDurationUs": 20,
+    "pulseEnergyPercent": 20,
+    "sampleCount": 5,
+    "triggerMode": "free",
+    "repetitionFrequencyHz": 1,
+    "triggerSkips": 0,
+    "triggerDelayUs": 0,
+    "warmUpTriggers": 0,
+    "mode": "single_exposure",
+    "start": "software",
+    "onOvertrigger": "stop",
+    "keepIncompleteCapture": false,
+    "saveTiffs": true,
+    "sendLive": false
+  },
+  "preferences": {
+    "showFrameFilename": false,
+    "autoscaleImages": false
+  },
+  "calibration": {
+    "timing": "timed",
+    "retain": true,
+    "rateHz": 1,
+    "z": null,
+    "units": "mm",
+    "camera": null
+  },
+  "setupRecords": {
+    "devices": [
+      {
+        "id": "opensync:SYNC001",
+        "name": "OpenSync",
+        "port": "COM7",
+        "serial": "SYNC001",
+        "adapter": "opensync"
+      }
+    ],
+    "profiles": [
+      {
+        "id": "sync-standard",
+        "name": "OpenSync",
+        "adapter": "opensync",
+        "outputChannels": 8,
+        "externalTrigger": true,
+        "externalGate": true,
+        "minInternalRateHz": 0.0625,
+        "maxInternalRateHz": 3125000,
+        "minExternalRateHz": null,
+        "maxExternalRateHz": 3125000
+      }
+    ],
+    "laserProfiles": [
+      {
+        "id": "demo-flashlamp",
+        "name": "Simulated flashlamp",
+        "kind": "flashlamp",
+        "minSeparationUs": 10,
+        "maxSeparationUs": null,
+        "oscillators": [
+          {
+            "flashlampWidthUs": 30,
+            "qSwitchWidthUs": 30,
+            "fullPowerDelayUs": 135,
+            "lowPowerDelayUs": 350
+          },
+          {
+            "flashlampWidthUs": 30,
+            "qSwitchWidthUs": 30,
+            "fullPowerDelayUs": 135,
+            "lowPowerDelayUs": 350
+          }
+        ],
+        "minFrequencyHz": 1,
+        "fundamentalFrequencyHz": 15
+      }
+    ],
+    "cameraDevices": [
+      {
+        "id": "gentl-cti:demo:fixture.cti:USB3:40192001:Basler:40192001",
+        "name": "Basler a2A1920-160umBAS",
+        "serial": "40192001",
+        "connection": "USB3",
+        "port": "Port 7",
+        "defaultProfileId": "camera-a2a1920-160umbas",
+        "model": "a2A1920-160umBAS",
+        "vendor": "Basler",
+        "adapter": "genicam"
+      }
+    ],
+    "cameraProfiles": [
+      {
+        "id": "camera-a2a1920-160umbas",
+        "name": "a2A1920-160umBAS",
+        "resolutionX": 1920,
+        "resolutionY": 1200,
+        "bitDepths": [
+          "Mono8",
+          "Mono12"
+        ],
+        "minGainDb": 0,
+        "maxGainDb": 48,
+        "sensorBinning": true,
+        "adapter": "genicam",
+        "triggerInput": 1,
+        "triggerTtlWidthUs": 100,
+        "triggerDelayUs": 17,
+        "minExposureUs": 100,
+        "maxExposureUs": 1000000,
+        "defaultExposureUs": 300,
+        "pivShutter": false,
+        "timingByDepth": {
+          "Mono8": {
+            "minInterframeUs": 65,
+            "maxFrameRateHz": 160
+          },
+          "Mono12": {
+            "minInterframeUs": 130,
+            "maxFrameRateHz": 80
+          }
+        }
+      }
+    ]
+  }
+}
