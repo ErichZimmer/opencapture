@@ -89,14 +89,15 @@ Python acquisition controller. Every recorded run freezes its effective
 equipment and timing configuration into ``experiment.yaml`` so acquisitions can
 be validated, simulated, or replayed consistently on the capture host.
 
-.. figure:: _static/opencapture_workspace.png
-   :alt: OpenCapture workspace showing the menu bar, project tree, assigned devices, and image viewer.
+.. figure:: _static/opencapture_utilities_timing.png
+   :alt: OpenCapture workspace showing the timing plot utility alongside the project tree, acquisition controls, and device summary.
    :class: opencapture-hero
    :width: 88%
    :align: center
 
    The OpenCapture browser workspace showing the top menu bar, project tree,
-   assigned devices, and image viewer.
+   assigned hardware, and the timing plot utility for camera exposure and laser
+   pulse synchronization.
 
 Acknowledgments
 ---------------

@@ -36,13 +36,14 @@ hardware definitions across projects while reviewing saved images offline.
        ``GENICAM_GENTL64_PATH`` and managed CTI producer discovery, and
        pluggable Python hardware adapters
 
-.. figure:: _static/opencapture_workspace.png
-   :alt: OpenCapture workspace showing the menu bar, project tree, assigned devices, and image viewer.
+.. figure:: _static/opencapture_utilities_timing.png
+   :alt: OpenCapture workspace showing the timing plot utility alongside the project tree, acquisition controls, and device summary.
    :width: 88%
    :align: center
 
    The OpenCapture browser workspace showing the top menu bar, project tree,
-   assigned devices, and image viewer.
+   assigned hardware, and the timing plot utility for camera exposure and laser
+   pulse synchronization.
 
 .. toctree::
    :maxdepth: 3
