@@ -41,14 +41,13 @@ from one Basler camera driven by OpenSync:
          resolutionY: 1200
          bitDepths: [Mono8, Mono12]
          triggerTtlWidthUs: 100
-         triggerDelayUs: 17
          minExposureUs: 100
          maxExposureUs: 1000000
-         defaultExposureUs: 300
+         defaultExposureUs: 6250
          pivShutter: false
          timingByDepth:
-           Mono8: {minInterframeUs: 65, maxFrameRateHz: 160}
-           Mono12: {minInterframeUs: 130, maxFrameRateHz: 80}
+           Mono8: {triggerDelayUs: 18, minInterframeUs: 65, maxFrameRateHz: 160}
+           Mono12: {triggerDelayUs: 20, minInterframeUs: 130, maxFrameRateHz: 80}
    synchronizer:
      device: "opensync:SYNC001"
      sequence_profile: piv-v1

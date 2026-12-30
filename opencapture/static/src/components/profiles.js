@@ -129,6 +129,7 @@ function shutterTiming(profile, depth) {
 
     const rows = table.createTBody();
     const fields = [
+        ['triggerDelayUs', 'Trigger-to-exposure delay (µs)'],
         ['minInterframeUs', 'Min interframe time (µs)'],
         ['maxFrameRateHz', 'Max FPS · Single shutter'],
         ['maxPivRateHz', 'Max FPS · Double shutter'],
@@ -206,11 +207,7 @@ function cameraDetails(profile, adapters) {
     const trigger = region('Trigger');
     trigger.append(
         field('Trigger input', triggerInput),
-        field('Trigger TTL width (µs)', width),
-        field(
-            'Trigger-to-exposure delay (µs)',
-            numericControl(profile.triggerDelayUs, 'triggerDelayUs')
-        )
+        field('Trigger TTL width (µs)', width)
     );
 
     const hardware = element('div', 'oc-camera-profile-column');

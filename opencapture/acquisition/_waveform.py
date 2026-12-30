@@ -184,7 +184,53 @@ def _check_opensync_camera_period(channel, edges, period_s):
         raise ProjectError(msg)
 
 
-def _resolve_sample_period_us(capture, sync, waveform):
+def _camera_rate_limit_hz(camera, mode):
+    profile = camera.get('profile') or {}
+    depth = camera.get('pixel_format')
+    timing = (profile.get('timingByDepth') or {}).get(depth)
+    if not timing:
+        return None
+
+    if mode == 'double_exposure_ab':
+        if profile.get('pivShutter'):
+            return timing.get('maxPivRateHz')
+        rate = timing.get('maxFrameRateHz')
+        return rate / 2 if rate else None
+
+    return timing.get('maxFrameRateHz')
+
+
+def _hardware_minimum_period_us(plan):
+    capture = plan['capture']
+    minimum = capture.get('minimum_period_us', 0)
+    mode = capture['mode']
+    rates = []
+
+    for camera in plan['cameras']:
+        if camera.get('roi') is not None:
+            continue
+        rate = _camera_rate_limit_hz(camera, mode)
+        if rate:
+            rates.append(rate)
+
+    laser = plan['synchronizer'].get('laser_profile')
+    if laser:
+        laser_rate = (
+            laser.get('maxFrequencyHz')
+            or laser.get('fundamentalFrequencyHz')
+        )
+        if laser_rate:
+            rates.append(laser_rate)
+
+    if rates:
+        minimum = max(minimum, math.ceil(1_000_000 / min(rates)))
+
+    return minimum
+
+
+def _resolve_sample_period_us(plan, waveform):
+    capture = plan['capture']
+    sync = plan['synchronizer']
     frequency = capture['repetition_frequency_hz']
 
     if frequency:
@@ -194,7 +240,7 @@ def _resolve_sample_period_us(capture, sync, waveform):
     else:
         period_us = max(
             math.ceil(waveform.end_us + 1),
-            capture.get('minimum_period_us', 0),
+            _hardware_minimum_period_us(plan),
         )
 
     rate = frequency
@@ -216,7 +262,7 @@ def synchronizer_config(plan: dict) -> tuple[dict, dict]:
     sync = plan['synchronizer']
     waveform = finite_waveform(plan)
 
-    period_us = _resolve_sample_period_us(capture, sync, waveform)
+    period_us = _resolve_sample_period_us(plan, waveform)
     period_s = period_us / 1_000_000
 
     channels = {camera['opensync_output'] for camera in plan['cameras']}

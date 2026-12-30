@@ -2,7 +2,6 @@ import {request} from '../api.js';
 import {applyAutoscaleParam} from '../preferences.js';
 import {button, element} from './controls.js';
 import {createDialog, showError} from './dialog.js';
-import {showCaptureReview} from './capture-review.js';
 
 export function capturePath(project) {
     return '/api/projects/' + encodeURIComponent(project.id) + '/capture';
@@ -68,7 +67,6 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
     const folder = element.querySelector('#capture-folder');
     const image = element.querySelector('#capture-image');
     const stop = element.querySelector('#capture-stop');
-    const review = element.querySelector('#capture-review');
     let project;
     let active;
     let timer;
@@ -98,7 +96,7 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         primary.title = stop.hidden
             ? 'Save project settings and start a finite capture with Save TIFFs selected'
             : stop.textContent;
-        primary.disabled = stop.hidden ? Boolean(run?.review_pending) : stop.disabled;
+        primary.disabled = stop.hidden ? false : stop.disabled;
         if (!run) {
             return;
         }
@@ -106,7 +104,6 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         state.textContent = [stopping && 'Stopping', progressText(run), stopError]
             .filter(Boolean).join(' · ');
         folder.textContent = run.output_directory ?? '';
-        review.hidden = !run.review_pending || needsCleanup;
         image.hidden = !run.image_folder;
         if (run.image_folder) {
             const path = '/api/projects/' + encodeURIComponent(project.id) + '/file';
@@ -211,6 +208,7 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
                 ) {
                     run = latest.run;
                 }
+                void refreshSavedImages();
             }
 
             draw(run);
@@ -341,23 +339,6 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
             }
         });
     }
-
-    review.addEventListener('click', async function openReview() {
-        const version = generation;
-        const path = capturePath(project) + '/' + active.run_id;
-        review.disabled = true;
-        try {
-            await showCaptureReview(path, review);
-            if (version === generation) {
-                await refreshSavedImages();
-                await restore();
-            }
-        } catch (error) {
-            await showError('Buffered capture could not be opened', error, review);
-        } finally {
-            review.disabled = false;
-        }
-    });
 
     return {
         select: function selectProject(next) {

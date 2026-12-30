@@ -72,9 +72,9 @@ def _validation_period(capture, cameras, laser):
     return Fraction(1_000_000) / _exact_number(frequency)
 
 
-def _shutter_window(exposure, profile):
+def _shutter_window(exposure, profile, timing):
     exposure_exact = _exact_number(exposure)
-    delay = _exact_number(profile.trigger_delay_us)
+    delay = _exact_number(timing.get('triggerDelayUs'))
     trigger_jitter = _exact_number(profile.trigger_jitter_us)
     exposure_jitter = _exact_number(profile.exposure_jitter_us)
 
@@ -92,8 +92,9 @@ def _shutter_window(exposure, profile):
 def camera_recovery_us(
     exposure_us: int | float,
     profile: CameraProfile,
+    timing: dict,
 ) -> int | Fraction:
-    window = _shutter_window(exposure_us, profile)
+    window = _shutter_window(exposure_us, profile, timing)
     return window.latest_close + _exact_number(profile.blind_time_us)
 
 
@@ -102,7 +103,7 @@ def minimum_single_interval_us(
     profile: CameraProfile,
     timing: dict,
 ) -> int | Fraction:
-    window = _shutter_window(exposure_us, profile)
+    window = _shutter_window(exposure_us, profile, timing)
     recovered = window.latest_close + _exact_number(profile.blind_time_us)
     gap = _exact_number(timing['minInterframeUs'])
     next_open = window.latest_close + gap
@@ -136,10 +137,10 @@ def check_camera_interval(
 
 
 def _pair_timing(camera):
-    profile = camera.profile
-    gap = camera.timing['minInterframeUs']
+    delay = camera.timing.get('triggerDelayUs')
+    gap = camera.timing.get('minInterframeUs')
 
-    if profile.trigger_delay_us is None or gap is None:
+    if delay is None or gap is None:
         msg = (
             'Double Exposure requires trigger delay (triggerDelayUs) and '
             'minimum shutter gap (minInterframeUs) in the camera profile '
@@ -148,7 +149,7 @@ def _pair_timing(camera):
         raise ProjectError(msg)
 
     return (
-        _exact_number(profile.trigger_delay_us),
+        _exact_number(delay),
         _exact_number(camera.exposure_us),
         _exact_number(gap),
     )
@@ -163,7 +164,7 @@ def _pair_offsets(cameras, spacing, width):
         )
         raise ProjectError(msg)
 
-    delay, exposure, gap = timing
+    _, exposure, gap = timing
     width_exact = _exact_number(width)
     if spacing < gap + width_exact:
         msg = (
@@ -173,12 +174,15 @@ def _pair_offsets(cameras, spacing, width):
         raise ProjectError(msg)
 
     interval = exposure + gap
-    midpoint = delay + exposure + Fraction(gap, 2)
-    first = midpoint - Fraction(spacing + width_exact, 2)
+    windows = [
+        _shutter_window(exposure, camera.profile, camera.timing)
+        for camera in cameras
+    ]
+    first_end = min(window.earliest_close for window in windows)
+    first = first_end - width_exact
     second = first + spacing - interval
 
-    for camera in cameras:
-        window = _shutter_window(exposure, camera.profile)
+    for camera, window in zip(cameras, windows, strict=True):
         outside_first = (
             first < window.latest_open
             or first + width_exact > window.earliest_close
@@ -212,7 +216,7 @@ def _check_camera_period(camera, capture, period, interval):
     remaining = period - spacing
     exposure = camera.exposure_us
     profile = camera.profile
-    window = _shutter_window(exposure, profile)
+    window = _shutter_window(exposure, profile, camera.timing)
 
     if camera.shutter_mode != 'single':
         if period <= window.latest_open + spacing:
@@ -241,7 +245,8 @@ def _check_camera_period(camera, capture, period, interval):
         )
         return
 
-    if remaining < max(spacing, camera_recovery_us(exposure, profile)):
+    recovery = camera_recovery_us(exposure, profile, camera.timing)
+    if remaining < max(spacing, recovery):
         msg = 'The camera must finish recovery before the next pair.'
         raise ProjectError(msg)
 
@@ -464,7 +469,11 @@ def plan_sequence(
             triggers[interval] = 'B'
     else:
         windows = [
-            _shutter_window(camera.exposure_us, camera.profile)
+            _shutter_window(
+                camera.exposure_us,
+                camera.profile,
+                camera.timing,
+            )
             for camera in cameras
         ]
         window = (

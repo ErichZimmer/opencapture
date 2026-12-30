@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 
 from filelock import Timeout
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, jsonify
 
 from ..adapters.registry import AdapterRegistry, selected_synchronizer
 from ..adapters.synchronizer import SynchronizerOpenError
@@ -19,7 +19,6 @@ from ..experiment import (
     resolve_acquisition,
 )
 from ..host import capture_host_lock, start_device_operation
-from ..preview import autoscale_flag, encode_preview_png, pixel_format_bits
 from ..projects._records import write_record
 from ..projects.assignments import project_catalog
 from ..projects.folders import project_capture_lock, safe_child
@@ -190,7 +189,7 @@ class ProjectRun:
         first_image = result.pop('first_image')
         saved = any(camera.saved for camera in snapshot.cameras)
 
-        if saved and not snapshot.review_pending:
+        if saved:
             folder = Path(snapshot.output_directory)
             result['image_folder'] = (
                 folder.relative_to(self.project_folder).as_posix()
@@ -385,10 +384,11 @@ class _CaptureSessions:
                 for event in events
                 if event['illumination_output']
             )
-            result['illumination'] = (
-                f'Diode pulse width: {width:g} µs. '
-                'Pulse energy control is unsupported.'
-            )
+            result['illumination'] = f'Pulse length: {width:g} µs.'
+        else:
+            energy = plan['capture'].get('pulse_energy_percent')
+            if energy is not None:
+                result['illumination'] = f'Pulse energy: {energy:g}%.'
 
         if not self.apply_guard.acquire(blocking=False):
             raise ProjectError('The capture host is busy.', 409)
@@ -537,9 +537,6 @@ class _CaptureSessions:
                         or snapshot.cleanup_required
                     ):
                         raise ProjectError('The capture host is busy.', 409)
-                    if snapshot.review_pending:
-                        msg = 'Close and save the buffered capture first.'
-                        raise ProjectError(msg, 409)
 
                 with self.guard:
                     if key in self.finished:
@@ -613,28 +610,6 @@ class _CaptureSessions:
 
         return active.response(snapshot)
 
-    def review(self, project, token):
-        with self.guard:
-            active = self._session(project, token)
-        return active.controller.review(token)
-
-    def review_frame(self, project, token, slot, order):
-        with self.guard:
-            active = self._session(project, token)
-
-        pixels = active.controller.review_frame(token, slot, order)
-        bits = pixel_format_bits(
-            active.controller.review_pixel_format(token, slot)
-        )
-        return pixels, bits
-
-    def save_review(self, project, token, removed_samples):
-        with self.guard:
-            active = self._session(project, token)
-
-        snapshot = active.controller.save_review(token, removed_samples)
-        return active.response(snapshot)
-
     def busy_projects(self):
         with self.guard:
             busy = {project for project, _ in self.preparing}
@@ -682,36 +657,6 @@ class _CaptureAPI:
     def stop(self, project, run_id):
         object_fields(self.payload(), ())
         return jsonify(self.service.stop(project, str(run_id)))
-
-    def review(self, project, run_id):
-        return jsonify(self.service.review(project, str(run_id)))
-
-    def review_frame(self, project, run_id, slot, order):
-        pixels, bits = self.service.review_frame(
-            project,
-            str(run_id),
-            slot,
-            order,
-        )
-        stream = encode_preview_png(
-            pixels,
-            sensor_bits=bits,
-            autoscale=autoscale_flag(request.args),
-            max_size=(1280, 960),
-        )
-        response = send_file(stream, mimetype='image/png', max_age=0)
-        response.cache_control.no_store = True
-        return response
-
-    def save_review(self, project, run_id):
-        body = self.payload()
-        object_fields(body, ('removed_samples',), ('removed_samples',))
-        result = self.service.save_review(
-            project,
-            str(run_id),
-            body['removed_samples'],
-        )
-        return jsonify(result)
 
 
 def acquisition_routes(
@@ -767,21 +712,6 @@ def acquisition_routes(
     api.add_url_rule(
         '/<uuid:run_id>/stop',
         view_func=handlers.stop,
-        methods=['POST'],
-    )
-    api.add_url_rule(
-        '/<uuid:run_id>/review',
-        view_func=handlers.review,
-        methods=['GET'],
-    )
-    api.add_url_rule(
-        '/<uuid:run_id>/review/<slot>/<int:order>',
-        view_func=handlers.review_frame,
-        methods=['GET'],
-    )
-    api.add_url_rule(
-        '/<uuid:run_id>/review/save',
-        view_func=handlers.save_review,
         methods=['POST'],
     )
 

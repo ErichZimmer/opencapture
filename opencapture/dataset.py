@@ -2,9 +2,10 @@ import csv
 import json
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from datetime import datetime
 from io import SEEK_END, StringIO
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import imageio.v3 as iio
 import numpy as np
@@ -124,7 +125,7 @@ def _frame_name(roles, acquisition_order, sample, exposure_role):
         raise ValueError(msg)
 
     if exposure_role in ('A', 'B'):
-        return f'pair_{sample:06d}_{exposure_role.lower()}.tif'
+        return f'img_{sample:06d}_{exposure_role.lower()}.tif'
     return f'frame_{sample:06d}.tif'
 
 
@@ -156,9 +157,9 @@ class RunDataset:
     """
     Create and maintain one capture run directory, its TIFFs, and CSV index.
 
-    Allocates a unique ``run_<id>`` directory under the validated capture
-    destination, writes lossless grayscale TIFF frames with embedded JSON
-    identity metadata, and appends committed rows atomically to
+    Allocates a unique ``run_yymmdd_hhmmss`` directory under the validated
+    capture destination, writes lossless grayscale TIFF frames with embedded
+    JSON identity metadata, and appends committed rows atomically to
     ``frames.csv``.
 
     Parameters
@@ -173,14 +174,11 @@ class RunDataset:
     initialize_images : bool, optional
         When ``True`` (default), create ``images/`` and the ``frames.csv``
         header immediately.
-    allocation_id : UUID or None, optional
-        Preferred UUID for the ``run_<id>`` directory name. If it already
-        exists on disk, a fresh UUID is allocated.
 
     Attributes
     ----------
     folder : Path
-        Allocated ``run_<id>`` directory on disk.
+        Allocated ``run_yymmdd_hhmmss`` directory on disk.
     closed : bool
         ``True`` after ``close()`` has been called.
 
@@ -200,7 +198,6 @@ class RunDataset:
         image_layout: str | None = None,
         *,
         initialize_images: bool = True,
-        allocation_id: UUID | None = None,
     ) -> None:
         snapshot = plan.as_dict()
         if image_layout is None:
@@ -231,13 +228,15 @@ class RunDataset:
         self.closed = False
         self.first_image = None
 
+        base = datetime.now().strftime('run_%y%m%d_%H%M%S')
+        suffix = 0
         while True:
-            run_id = allocation_id or uuid4()
-            self.folder = destination / f'run_{run_id.hex}'
+            name = f'{base}_{suffix}' if suffix else base
+            self.folder = destination / name
             try:
                 self.folder.mkdir()
             except FileExistsError:
-                allocation_id = None
+                suffix += 1
                 continue
             break
 

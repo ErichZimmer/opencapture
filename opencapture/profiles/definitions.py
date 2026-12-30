@@ -33,7 +33,6 @@ PROFILE_CATEGORIES = {
 PROFILE_TYPES = tuple(PROFILE_CATEGORIES.values())
 
 _CAMERA_VALUES = (
-    'triggerDelayUs',
     'minExposureUs',
     'maxExposureUs',
     'defaultExposureUs',
@@ -179,12 +178,13 @@ def _shutter_settings(payload, depths):
     if not depths or not isinstance(table, dict) or set(table) != set(depths):
         raise ProjectError('Provide timing for each enabled bit depth.')
 
-    fields = ['minInterframeUs', 'maxFrameRateHz']
+    fields = ['triggerDelayUs', 'minInterframeUs', 'maxFrameRateHz']
     if native:
         fields.append('maxPivRateHz')
     if fixed:
         fields.append('exposure1Us')
 
+    zero_ok = ('triggerDelayUs', 'minInterframeUs')
     timings = {}
     for depth in depths:
         row = table[depth]
@@ -192,7 +192,7 @@ def _shutter_settings(payload, depths):
         _check_numbers(row, fields)
         for key in fields:
             value = row[key]
-            if value is None or (key != 'minInterframeUs' and value == 0):
+            if value is None or (key not in zero_ok and value == 0):
                 raise ProjectError(f'Enter a valid {key} for {depth}.')
         timings[depth] = dict(row)
 
@@ -288,7 +288,6 @@ def _camera_profile(payload, identifier, name, adapter):
         trigger_input=pin,
         **capabilities,
         **shutter,
-        trigger_delay_us=payload.get('triggerDelayUs'),
         trigger_jitter_us=payload.get('triggerJitterUs'),
         exposure_jitter_us=payload.get('exposureJitterUs'),
         blind_time_us=payload.get('blindTimeUs'),

@@ -208,9 +208,7 @@ class RunSnapshot:
     first_image : str or None
         Path to the first confirmed saved TIFF image, if any.
     buffered_frames : int, optional
-        Frames currently held in RAM for operator review.
-    review_pending : bool, optional
-        Whether the finalized run awaits operator review and save.
+        Frames currently held in RAM before flushing to disk.
     discarded_frames : int, optional
         Count of incomplete RAM-buffered frames discarded at finalization.
     """
@@ -231,7 +229,6 @@ class RunSnapshot:
     report_pending: bool
     first_image: str | None
     buffered_frames: int = 0
-    review_pending: bool = False
     discarded_frames: int = 0
 
     @property
@@ -242,14 +239,13 @@ class RunSnapshot:
         Returns
         -------
         bool
-            ``True`` while the run is active or still has pending cleanup,
-            report publication, or RAM review.
+            ``True`` while the run is active or still has pending cleanup or
+            report publication.
         """
         return (
             self.state != 'Finalized'
             or self.cleanup_required
             or self.report_pending
-            or self.review_pending
         )
 
 
@@ -337,7 +333,6 @@ class _Run:
             finalized and storage.report_pending,
             storage.first_image,
             storage.buffer.count,
-            finalized and storage.review_pending,
             storage.discarded_frames,
         )
 
@@ -367,9 +362,7 @@ class _Run:
             'experiment': 'experiment.yaml',
             'frame_index': 'frames.csv',
             'buffer_in_ram': True,
-            'review_pending': snapshot.review_pending,
             'discarded_frames': storage.discarded_frames,
-            'removed_samples': sorted(storage.buffer.removed or ()),
         }
 
     def transition(self, state):
@@ -432,8 +425,7 @@ def _retry_pending_report(controller, run_id, pending):
     storage = pending.storage
     try:
         storage.close_writer(terminate=True)
-        if not storage.review_pending:
-            storage.close_dataset()
+        storage.close_dataset()
         storage.persist_report()
     except Exception as error:
         msg = f'Could not publish the final report: {error}'
@@ -463,8 +455,10 @@ def _finish_deferred_cleanup(run):
 
     storage.close_writer(terminate=True)
     storage.discard_incomplete_buffer()
-    if not storage.review_pending:
-        storage.close_dataset()
+    if storage.buffer.count > 0:
+        storage.save_buffered()
+        storage.report_pending = True
+    storage.close_dataset()
     if storage.report_pending:
         storage.persist_report()
         storage.report_pending = False
@@ -477,8 +471,8 @@ class AcquisitionController:
     Concurrent and repeated intents for an existing ID return its snapshot.
     ``stop`` signals the worker and ``wait`` returns the published final
     outcome. ``retry_cleanup`` releases a reservation held after a cleanup
-    fault. Recorded captures buffer eligible frames in RAM until
-    ``save_review`` writes the selected TIFFs.
+    fault. Recorded captures buffer eligible frames in RAM during acquisition
+    and automatically flush them to TIFF files when finalizing.
 
     Parameters
     ----------
@@ -523,7 +517,6 @@ class AcquisitionController:
         self.condition = threading.Condition()
         self._active = None
         self._pending_reports = {}
-        self._reviews = {}
         self._snapshots = {}
         self._project_locks = {}
         self._cleanup_lock = threading.Lock()
@@ -673,13 +666,20 @@ class AcquisitionController:
             if devices_closed:
                 storage.discard_incomplete_buffer()
 
-        held_for_review = storage.review_pending
-        can_close_dataset = not (
-            storage.writer_closing
-            or execution.drain_deferred
-            or held_for_review
+        can_flush = (
+            devices_closed
+            and not storage.writer_closing
+            and not execution.drain_deferred
         )
-        if can_close_dataset:
+        if can_flush and storage.buffer.count > 0:
+            try:
+                storage.save_buffered()
+            except Exception as error:
+                run.fault(f'Could not save buffered TIFFs: {error}')
+                run.outcome = 'failure'
+                storage.buffer.clear()
+
+        if can_flush:
             storage.close_dataset()
 
         self._save_final_report(run)
@@ -695,8 +695,6 @@ class AcquisitionController:
                 self._save_final_report(run)
 
         with self.condition:
-            if held_for_review:
-                self._reviews[run.run_id] = run
             if released:
                 self._active = None
                 if storage.report_pending:
@@ -765,185 +763,8 @@ class AcquisitionController:
                 raise ProjectError(msg, 409) from error
 
             with self.condition:
-                if run.storage.review_pending:
-                    self._reviews[run.run_id] = run
-                else:
-                    self._reviews.pop(run.run_id, None)
                 self._active = None
                 self._publish(run.snapshot())
-
-    def _review_run(self, run_id):
-        with self.condition:
-            snapshot = self.snapshot(run_id)
-            run = self._reviews.get(run_id)
-            if run is None:
-                msg = 'This run has no frames waiting for review.'
-                raise ProjectError(msg, 404)
-            if snapshot.cleanup_required or snapshot.report_pending:
-                msg = 'Finish capture cleanup before reviewing frames.'
-                raise ProjectError(msg, 409)
-            return run
-
-    def review(self, run_id: str) -> dict:
-        """
-        Return RAM-buffered capture metadata for operator review.
-
-        Parameters
-        ----------
-        run_id : str
-            Identifier of a finalized run with buffered frames.
-
-        Returns
-        -------
-        dict
-            Sample count, roles, per-camera last frame order, alignment
-            status, and any previously submitted sample removals.
-
-        Raises
-        ------
-        ProjectError
-            With status 404 if ``run_id`` is unknown or has no frames
-            waiting for review, or status 409 if cleanup is still pending.
-        """
-        with self._cleanup_lock:
-            run = self._review_run(run_id)
-            buffer = run.storage.buffer
-            return {
-                'samples': run.capture['samples'],
-                'roles': list(run.roles),
-                'cameras': [
-                    {
-                        'slot': camera.slot,
-                        'last_frame': max(
-                            buffer.frames[camera.slot],
-                            default=0,
-                        ),
-                    }
-                    for camera in run.cameras
-                ],
-                'aligned': buffer.complete,
-                'removed_samples': sorted(buffer.removed or ()),
-                'saving_started': buffer.removed is not None,
-            }
-
-    def review_frame(self, run_id: str, slot: str, order: int):
-        """
-        Return the pixel array for one buffered review frame.
-
-        Parameters
-        ----------
-        run_id : str
-            Finalized run identifier.
-        slot : str
-            Camera slot alias.
-        order : int
-            One-based acquisition order of the frame.
-
-        Returns
-        -------
-        numpy.ndarray
-            Uncompressed grayscale frame held in the RAM buffer.
-
-        Raises
-        ------
-        ProjectError
-            With status 404 if the run or frame is not in the review
-            buffer, or status 409 if capture cleanup is still pending.
-        """
-        with self._cleanup_lock:
-            run = self._review_run(run_id)
-            frame = run.storage.buffer.frames.get(slot, {}).get(order)
-            if frame is None:
-                msg = 'This frame is missing from the RAM buffer.'
-                raise ProjectError(msg, 404)
-            return frame.pixels
-
-    def review_pixel_format(self, run_id: str, slot: str) -> str | None:
-        """
-        Return the planned pixel format for one camera in a buffered review.
-
-        Parameters
-        ----------
-        run_id : str
-            Finalized run identifier.
-        slot : str
-            Camera slot alias.
-
-        Returns
-        -------
-        str or None
-            Pixel format declared for ``slot`` in the run plan, or ``None``
-            if ``slot`` is not part of the run.
-
-        Raises
-        ------
-        ProjectError
-            With status 404 if the run has no buffered review, or status 409
-            if capture cleanup or report publication is still pending.
-        """
-        with self._cleanup_lock:
-            run = self._review_run(run_id)
-            for camera in run.cameras:
-                if camera.assignment.alias == slot:
-                    return camera.assignment.pixel_format
-
-            return None
-
-    def save_review(self, run_id: str, samples: list[int]) -> RunSnapshot:
-        """
-        Persist buffered frames to TIFF files while excluding ``samples``.
-
-        Parameters
-        ----------
-        run_id : str
-            Finalized run identifier.
-        samples : list of int
-            One-based sample numbers to omit across all cameras. Must be
-            empty when saving an incomplete capture.
-
-        Returns
-        -------
-        RunSnapshot
-            Updated finalized snapshot after saving and clearing the buffer.
-
-        Raises
-        ------
-        ProjectError
-            With status 404 if ``run_id`` is unknown or has no buffered
-            review; if ``samples`` is invalid or removals are requested on
-            an incomplete capture; or with status 409 if cleanup or report
-            publication is pending, a retry passes mismatched ``samples``,
-            or disk writes fail.
-        """
-        with self._cleanup_lock:
-            snapshot = self.snapshot(run_id)
-            if snapshot.state == 'Finalized' and snapshot.buffered_frames == 0:
-                return snapshot
-
-            run = self._review_run(run_id)
-            invalid_samples = not isinstance(samples, list) or any(
-                type(sample) is not int or not 1 <= sample <= snapshot.samples
-                for sample in samples
-            )
-            if invalid_samples:
-                raise ProjectError('Choose valid sample numbers to remove.')
-            if samples and not run.storage.buffer.complete:
-                msg = 'Only a complete capture can be edited by sample.'
-                raise ProjectError(msg)
-
-            try:
-                run.storage.save_buffered(frozenset(samples))
-            except ProjectError:
-                raise
-            except Exception as error:
-                msg = f'Could not save the buffered TIFFs: {error}'
-                raise ProjectError(msg, 409) from error
-            finally:
-                self._publish(run.snapshot())
-
-            with self.condition:
-                del self._reviews[run_id]
-                return self.snapshot(run_id)
 
     def snapshot(self, run_id: str) -> RunSnapshot:
         """

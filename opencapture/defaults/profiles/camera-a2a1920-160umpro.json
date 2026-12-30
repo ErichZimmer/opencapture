@@ -1,0 +1,41 @@
+{
+  "type": "camera",
+  "id": "camera-a2a1920-160umpro",
+  "name": "a2A1920-160umPRO",
+  "resolutionX": 1920,
+  "resolutionY": 1200,
+  "bitDepths": [
+    "Mono8",
+    "Mono12"
+  ],
+  "minGainDb": 0,
+  "maxGainDb": 48,
+  "sensorBinning": true,
+  "adapter": "genicam",
+  "triggerInput": 2,
+  "triggerTtlWidthUs": 100,
+  "minExposureUs": 100,
+  "maxExposureUs": 1000000,
+  "defaultExposureUs": 300,
+  "pivShutter": true,
+  "fixedExposures": false,
+  "pivExposure": {
+    "minExposureUs": 100,
+    "maxExposureUs": 1000,
+    "defaultExposureUs": 200
+  },
+  "timingByDepth": {
+    "Mono8": {
+      "triggerDelayUs": 18,
+      "minInterframeUs": 65,
+      "maxFrameRateHz": 160,
+      "maxPivRateHz": 80
+    },
+    "Mono12": {
+      "triggerDelayUs": 20,
+      "minInterframeUs": 130,
+      "maxFrameRateHz": 80,
+      "maxPivRateHz": 40
+    }
+  }
+}

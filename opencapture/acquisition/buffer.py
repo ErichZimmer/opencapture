@@ -85,7 +85,6 @@ class CaptureBuffer:
         self.bytes = 0
         self.count = 0
         self.complete = False
-        self.removed = None
         self.pending_write = None
 
     def check_capacity(self, required: int) -> None:

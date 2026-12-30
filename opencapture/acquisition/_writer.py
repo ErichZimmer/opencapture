@@ -22,7 +22,7 @@ class _WriterDisconnected(ConnectionError):
     pass
 
 
-def _allocate_dataset(plan, roots, image_layout, allocation_id):
+def _allocate_dataset(plan, roots, image_layout):
     global _writer_dataset
 
     _writer_dataset = RunDataset(
@@ -30,7 +30,6 @@ def _allocate_dataset(plan, roots, image_layout, allocation_id):
         roots,
         image_layout,
         initialize_images=False,
-        allocation_id=allocation_id,
     )
     return _writer_dataset
 

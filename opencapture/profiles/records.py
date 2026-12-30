@@ -26,7 +26,6 @@ class CameraProfile:
     bit_depths: tuple[str, ...]
     timing_by_depth: dict
     trigger_input: int | None = None
-    trigger_delay_us: TimingValue = None
     trigger_jitter_us: TimingValue = None
     exposure_jitter_us: TimingValue = None
     blind_time_us: TimingValue = None
@@ -62,7 +61,6 @@ class CameraProfile:
             'minGainDb': self.min_gain_db,
             'maxGainDb': self.max_gain_db,
             'sensorBinning': self.sensor_binning,
-            'triggerDelayUs': self.trigger_delay_us,
             'minExposureUs': self.min_exposure_us,
             'maxExposureUs': self.max_exposure_us,
             'defaultExposureUs': self.default_exposure_us,

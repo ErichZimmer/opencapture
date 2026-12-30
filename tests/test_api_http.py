@@ -606,6 +606,7 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         sync_ids = {row['id'] for row in library['profiles']}
         laser_ids = {row['id'] for row in library['laserProfiles']}
         self.assertIn('camera-a2a1920-160umbas', cam_ids)
+        self.assertIn('camera-a2a1920-160umpro', cam_ids)
         self.assertIn('camera-aca2500-60um', cam_ids)
         self.assertIn('sync-standard', sync_ids)
         self.assertIn('laser-evergreen', laser_ids)
@@ -624,8 +625,16 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
             'maxExposureUs': 500000,
             'defaultExposureUs': 250,
             'timingByDepth': {
-                'Mono8': {'minInterframeUs': 80, 'maxFrameRateHz': 120},
-                'Mono12': {'minInterframeUs': 140, 'maxFrameRateHz': 60},
+                'Mono8': {
+                    'triggerDelayUs': 18,
+                    'minInterframeUs': 80,
+                    'maxFrameRateHz': 120,
+                },
+                'Mono12': {
+                    'triggerDelayUs': 20,
+                    'minInterframeUs': 140,
+                    'maxFrameRateHz': 60,
+                },
             },
         }
         create_cam = self.client.put(
@@ -810,7 +819,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
                     'slot': camera['slot'],
                     'deviceId': camera['deviceId'],
                     'bounds': None,
-                    'exposureUs': 300,
+                    'exposureUs': 6250,
                     'bitDepth': 'Mono12',
                     'gainDb': 0,
                     'sensorBinning': False,
@@ -837,7 +846,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
                     'slot': camera['slot'],
                     'deviceId': camera['deviceId'],
                     'bounds': None,
-                    'exposureUs': 300,
+                    'exposureUs': 6250,
                     'bitDepth': 'Mono12',
                     'gainDb': 0,
                     'sensorBinning': True,
@@ -869,7 +878,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
                         'xEnd': 640,
                         'yEnd': 480,
                     },
-                    'exposureUs': 300,
+                    'exposureUs': 6250,
                     'bitDepth': 'Mono8',
                     'gainDb': 0,
                     'sensorBinning': False,
@@ -967,46 +976,15 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
             lambda data: data.get('state') == 'Finalized',
         )
         self.assertEqual(finalized['outcome'], 'success')
-        self.assertTrue(finalized['review_pending'])
-        self.assertEqual(finalized['buffered_frames'], 8)
+        self.assertEqual(finalized['buffered_frames'], 0)
         self.assertEqual(finalized['completed_samples'], 4)
         self.assertFalse(finalized['cleanup_required'])
+        self.assertEqual(finalized['cameras'][0]['saved'], 8)
+        self.assertIn('image_folder', finalized)
+        self.assertIn('image', finalized)
 
-        review_resp = self.client.get(
-            f'/api/projects/{project_id}/capture/{run_id}/review',
-        )
-        self.assertEqual(review_resp.status_code, 200)
-        review = review_resp.get_json()
-        self.assertEqual(review['samples'], 4)
-        self.assertEqual(review['roles'], ['A', 'B'])
-        self.assertTrue(review['aligned'])
-        self.assertEqual(
-            review['cameras'],
-            [{'slot': 'cam0', 'last_frame': 8}],
-        )
-
-        frame_resp = self.client.get(
-            f'/api/projects/{project_id}/capture/{run_id}/review/cam0/1',
-        )
-        self.assert_png(frame_resp)
-        self.assertIn(
-            'no-store',
-            frame_resp.headers.get('Cache-Control', ''),
-        )
-
-        save_resp = self.client.post(
-            f'/api/projects/{project_id}/capture/{run_id}/review/save',
-            json={'removed_samples': [2]},
-        )
-        self.assertEqual(save_resp.status_code, 200)
-        saved = save_resp.get_json()
-        self.assertFalse(saved['review_pending'])
-        self.assertEqual(saved['buffered_frames'], 0)
-        self.assertEqual(saved['cameras'][0]['saved'], 6)
-        self.assertIn('image_folder', saved)
-        self.assertIn('image', saved)
-
-        run_dir = Path(saved['output_directory'])
+        run_dir = Path(finalized['output_directory'])
+        self.assertRegex(run_dir.name, r'^run_\d{6}_\d{6}(?:_\d+)?$')
         experiment_path = run_dir / 'experiment.yaml'
         report_path = run_dir / 'run.yaml'
         index_path = run_dir / 'frames.csv'
@@ -1022,14 +1000,13 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
 
         report_doc = loader.load(report_path.read_text(encoding='utf-8'))
         self.assertEqual(report_doc['outcome'], 'success')
-        self.assertEqual(report_doc['removed_samples'], [2])
 
         with index_path.open(encoding='utf-8', newline='') as handle:
             rows = list(csv.DictReader(handle))
 
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 8)
         saved_samples = {int(row['sample']) for row in rows}
-        self.assertEqual(saved_samples, {1, 3, 4})
+        self.assertEqual(saved_samples, {1, 2, 3, 4})
 
         for row in rows:
             tiff_path = run_dir / row['path']
@@ -1037,18 +1014,18 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
             frame = read_frame(tiff_path)
             self.assertEqual(frame.ndim, 2)
 
-        image_folder = saved['image_folder']
+        image_folder = finalized['image_folder']
         files_resp = self.client.get(
             f'/api/projects/{project_id}/files',
             query_string={'path': f'{image_folder}/images'},
         )
         self.assertEqual(files_resp.status_code, 200)
         file_entries = files_resp.get_json()['entries']
-        self.assertEqual(len(file_entries), 6)
+        self.assertEqual(len(file_entries), 8)
 
         first_row = rows[0]
         first_disk_tiff = run_dir / first_row['path']
-        image_rel = saved['image']
+        image_rel = finalized['image']
 
         preview_by_path = self.client.get(
             f'/api/projects/{project_id}/file',
@@ -1140,7 +1117,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         self.assertEqual(finalized['abort_source'], 'operator')
         self.assertTrue(finalized['stop_requested'])
         self.assertFalse(finalized['cleanup_required'])
-        self.assertFalse(finalized['review_pending'])
+        self.assertEqual(finalized['buffered_frames'], 0)
 
 
 class TestCalibrationLifecycle(_HttpApiTestCase):

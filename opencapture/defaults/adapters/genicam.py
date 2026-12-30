@@ -41,6 +41,13 @@ _MONO_DTYPES = {
     'Mono12': np.dtype('uint16'),
     'Mono16': np.dtype('uint16'),
 }
+_SEQUENCER_CONFIG_NODES = (
+    'SequencerSetSelector',
+    'SequencerPathSelector',
+    'SequencerTriggerSource',
+    'SequencerSetNext',
+    'SequencerSetSave',
+)
 
 
 class _IncompleteBuffer(Callback):
@@ -169,6 +176,25 @@ def _frame_id_skipped(last_id, frame_id, buffer):
     return True
 
 
+def _enum_entry_available(node, name: str) -> bool:
+    getter = getattr(node, 'get_entry_by_name', None)
+    if getter is not None:
+        try:
+            entry = getter(name)
+        except Exception:
+            return False
+        return entry is not None and genapi.is_available(entry)
+
+    return name in getattr(node, 'symbolics', ())
+
+
+def _numeric_tolerance(node, default: float = 0.0) -> float:
+    has_inc = getattr(node, 'has_inc', None)
+    if callable(has_inc) and has_inc():
+        return float(node.inc) / 2 + 1e-6
+    return default
+
+
 class GenICamAdapter(CameraAdapter):
     @classmethod
     def discover_producers(cls) -> list[Path]:
@@ -187,6 +213,7 @@ class GenICamAdapter(CameraAdapter):
         self.undo = []
         self.serial = None
         self.route = None
+        self.shutter_mode = 'single'
 
     @classmethod
     def from_state(cls, state=None) -> 'GenICamAdapter':
@@ -262,16 +289,80 @@ class GenICamAdapter(CameraAdapter):
 
         self.nodes = self.acquirer.remote_device.node_map
 
+    def _check_lock(self) -> bool:
+        mode = self.optional('SequencerMode')
+        return mode is not None and mode.value == 'On'
+
+    def _require_unlocked(self) -> None:
+        if self._check_lock():
+            msg = (
+                f'{self.serial}: sequencer is locked; unlock before '
+                'modifying camera settings.'
+            )
+            raise RuntimeError(msg)
+
+    def _disable_sequencer(self) -> None:
+        config_mode = self.optional('SequencerConfigurationMode')
+        if config_mode is not None and config_mode.value != 'Off':
+            config_mode.value = 'Off'
+
+        mode = self.optional('SequencerMode')
+        if mode is not None and mode.value != 'Off':
+            mode.value = 'Off'
+
+    def _unlock_sequencer(self) -> None:
+        mode = self.optional('SequencerMode')
+        if mode is None:
+            msg = f'{self.serial}: SequencerMode is unavailable.'
+            raise ValueError(msg)
+        if mode.value != 'Off':
+            mode.value = 'Off'
+
+        config_mode = self.optional('SequencerConfigurationMode')
+        if config_mode is None:
+            msg = f'{self.serial}: SequencerConfigurationMode is unavailable.'
+            raise ValueError(msg)
+        if config_mode.value != 'On':
+            config_mode.value = 'On'
+
+    def _lock_sequencer(self) -> None:
+        config_mode = self.optional('SequencerConfigurationMode')
+        if config_mode is not None and config_mode.value != 'Off':
+            config_mode.value = 'Off'
+
+        mode = self.optional('SequencerMode')
+        if mode is None:
+            msg = f'{self.serial}: SequencerMode is unavailable.'
+            raise ValueError(msg)
+        if mode.value != 'On':
+            mode.value = 'On'
+
+    def _reset_to_default(self) -> None:
+        self._disable_sequencer()
+        selector = self.optional('UserSetSelector')
+        loader = self.optional('UserSetLoad')
+        if (
+            selector is not None
+            and loader is not None
+            and _enum_entry_available(selector, 'Default')
+        ):
+            selector.value = 'Default'
+            loader.execute()
+        self.undo.clear()
+
     def connect(self, assignment: dict) -> None:
         paths = self.producer_paths(self.state)
         self.serial = assignment['serial']
         self.route = self._resolve(assignment, paths)
         self._attach(paths, self.serial)
+        self._reset_to_default()
 
         defaults = (
             ('AcquisitionMode', 'Continuous'),
-            ('ExposureAuto', 'Off'),
+            ('AcquisitionFrameRateEnable', False),
             ('ExposureMode', 'Timed'),
+            ('ExposureAuto', 'Off'),
+            ('GainAuto', 'Off'),
         )
         for name, value in defaults:
             if self.optional(name) is not None:
@@ -280,9 +371,13 @@ class GenICamAdapter(CameraAdapter):
         selector = self.optional('TriggerSelector')
         if selector is not None:
             for trigger in selector.symbolics:
+                if not _enum_entry_available(selector, trigger):
+                    continue
                 self.set_feature('TriggerSelector', trigger)
-                self.set_feature('TriggerMode', 'Off')
-            self.set_feature('TriggerSelector', 'FrameStart')
+                if self.optional('TriggerMode') is not None:
+                    self.set_feature('TriggerMode', 'Off')
+            if _enum_entry_available(selector, 'FrameStart'):
+                self.set_feature('TriggerSelector', 'FrameStart')
         elif self.optional('TriggerMode') is not None:
             self.set_feature('TriggerMode', 'Off')
 
@@ -330,28 +425,45 @@ class GenICamAdapter(CameraAdapter):
 
     def close(self) -> None:
         try:
-            if self.undo and self.acquirer is None:
-                self._attach(self.producer_paths(self.state), self.serial)
             if self.acquirer is not None:
                 self.acquirer.stop()
-                self.restore(0)
+                self._reset_to_default()
         finally:
             if self.acquirer is not None:
                 self.acquirer.destroy()
                 self.acquirer = None
                 self.nodes = None
+            self.undo.clear()
             self.resources.close()
 
-    def _check_bit_depth(self, pixel_format):
+    def configure_shutter(self, mode: str) -> None:
+        if mode == 'piv_fixed':
+            msg = (
+                'GenICam PIV shutter uses an adjustable first exposure; '
+                'disable Fixed Exposures in the camera profile.'
+            )
+            raise ValueError(msg)
+        if mode not in ('single', 'piv_adjustable'):
+            msg = f'Unsupported shutter mode {mode!r}.'
+            raise ValueError(msg)
+
+        self.shutter_mode = mode
+
+    def _check_bit_depth(self, pixel_format: str) -> None:
         if pixel_format not in _MONO_DTYPES:
             msg = f'Unsupported monochrome format {pixel_format}.'
             raise ValueError(msg)
+
+        node = self.optional('PixelFormat')
+        if node is None or not _enum_entry_available(node, pixel_format):
+            msg = f'PixelFormat {pixel_format} is unavailable.'
+            raise ValueError(msg)
+
+    def _set_bit_depth(self, pixel_format: str) -> None:
+        self._require_unlocked()
         self.set_feature('PixelFormat', pixel_format)
 
-    def _check_gain(self, gain_db):
-        if self.optional('GainAuto') is not None:
-            self.set_feature('GainAuto', 'Off')
-
+    def _check_gain(self, gain_db: float) -> None:
         gain = self.optional('Gain')
         if gain is None:
             return super()._check_gain(gain_db)
@@ -360,10 +472,38 @@ class GenICamAdapter(CameraAdapter):
             msg = f'Gain {gain_db} dB outside {gain.min} to {gain.max} dB.'
             raise ValueError(msg)
 
-        step = gain.inc if gain.has_inc() else 0.1
-        self.set_feature('Gain', gain_db, tolerance=step / 2 + 1e-6)
+    def _set_gain(self, gain_db: float) -> None:
+        self._require_unlocked()
+        if self.optional('GainAuto') is not None:
+            self.set_feature('GainAuto', 'Off')
 
-    def _enable_sensor_binning(self):
+        gain = self.optional('Gain')
+        if gain is None:
+            return super()._set_gain(gain_db)
+
+        tolerance = _numeric_tolerance(gain, default=0.05 + 1e-6)
+        self.set_feature('Gain', gain_db, tolerance=tolerance)
+
+    def _check_binning(self, enabled: bool) -> None:
+        if not enabled:
+            return
+
+        selector = self.optional('BinningSelector')
+        if selector is None or not _enum_entry_available(selector, 'Sensor'):
+            msg = 'Sensor Binning is unavailable on this camera.'
+            raise ValueError(msg)
+
+        for axis in ('BinningHorizontal', 'BinningVertical'):
+            node = self.optional(axis)
+            if node is None or not node.min <= 2 <= node.max:
+                msg = f'{axis} does not support 2× Sensor Binning.'
+                raise ValueError(msg)
+
+    def _set_binning(self, enabled: bool) -> None:
+        if not enabled:
+            return
+
+        self._require_unlocked()
         self.set_feature('BinningSelector', 'Sensor')
         self._check_resolution()
         for name in ('Width', 'Height'):
@@ -375,7 +515,7 @@ class GenICamAdapter(CameraAdapter):
             if self.optional(mode_name) is not None:
                 self.set_feature(mode_name, 'Sum')
 
-    def _verify_binning(self):
+    def _verify_binning(self) -> None:
         if self.nodes.BinningSelector.value != 'Sensor':
             raise ValueError('Camera changed the selected binning stage.')
 
@@ -387,12 +527,43 @@ class GenICamAdapter(CameraAdapter):
                 raise ValueError(msg)
 
     def _check_resolution(self) -> tuple[int, int]:
+        self._require_unlocked()
         for name in ('OffsetX', 'OffsetY'):
             if self.optional(name) is not None:
                 self.set_feature(name, 0)
         return self.nodes.Width.max, self.nodes.Height.max
 
-    def _check_roi(self, roi, resolution):
+    def _check_roi(
+        self,
+        roi: dict | None,
+        resolution: tuple[int, int],
+    ) -> None:
+        if roi is None:
+            return
+
+        max_width, max_height = resolution
+        x = roi['xStart']
+        y = roi['yStart']
+        width = roi['xEnd'] - x
+        height = roi['yEnd'] - y
+        in_bounds = (
+            x >= 0
+            and y >= 0
+            and width > 0
+            and height > 0
+            and x + width <= max_width
+            and y + height <= max_height
+        )
+        if not in_bounds:
+            msg = f'ROI exceeds sensor resolution {max_width} × {max_height}.'
+            raise ValueError(msg)
+
+    def _set_roi(
+        self,
+        roi: dict | None,
+        resolution: tuple[int, int],
+    ) -> None:
+        self._require_unlocked()
         width, height = resolution
         x = 0
         y = 0
@@ -413,6 +584,251 @@ class GenICamAdapter(CameraAdapter):
             if getattr(self.nodes, name).value != value:
                 raise ValueError(f'{name} did not retain {value}.')
 
+    def _check_exposure(self, exposure_us: float) -> None:
+        exposure = self.optional('ExposureTime')
+        if exposure is None:
+            msg = f'{self.serial}: ExposureTime is unavailable.'
+            raise ValueError(msg)
+        if not exposure.min <= exposure_us <= exposure.max:
+            msg = (
+                f'Exposure {exposure_us} µs outside '
+                f'{exposure.min} to {exposure.max} µs.'
+            )
+            raise ValueError(msg)
+
+    def _set_exposure(self, exposure_us: float) -> None:
+        self._require_unlocked()
+        exposure = self.nodes.ExposureTime
+        tolerance = _numeric_tolerance(exposure, default=1e-3)
+        self.set_feature('ExposureTime', exposure_us, tolerance=tolerance)
+
+    def _get_pin_info(self, line: str) -> str | None:
+        selector = self.optional('LineSelector')
+        if selector is None or not _enum_entry_available(selector, line):
+            return None
+
+        self.set_feature('LineSelector', line)
+        line_mode = self.optional('LineMode')
+        if line_mode is None:
+            return None
+
+        can_in = _enum_entry_available(line_mode, 'Input')
+        can_out = _enum_entry_available(line_mode, 'Output')
+        if can_in and can_out:
+            return 'both'
+        if can_in:
+            return 'input'
+        if can_out:
+            return 'output'
+        return None
+
+    def _set_trigger_pin(
+        self,
+        line: str,
+        activation: str,
+        *,
+        burst: bool = False,
+    ) -> dict:
+        self._require_unlocked()
+        pin_info = self._get_pin_info(line)
+        if pin_info == 'output':
+            msg = f'{self.serial}: {line} is output-only.'
+            raise ValueError(msg)
+        if pin_info == 'both':
+            self.set_feature('LineSelector', line)
+            self.set_feature('LineMode', 'Input')
+
+        applied = {}
+        if burst:
+            selector = self.optional('TriggerSelector')
+            has_burst = selector is not None and _enum_entry_available(
+                selector,
+                'FrameBurstStart',
+            )
+            if not has_burst:
+                msg = f'{self.serial}: FrameBurstStart is unavailable.'
+                raise ValueError(msg)
+
+            if _enum_entry_available(selector, 'FrameStart'):
+                self.set_feature('TriggerSelector', 'FrameStart')
+                self.set_feature('TriggerMode', 'Off')
+
+            applied['TriggerSelector'] = self.set_feature(
+                'TriggerSelector',
+                'FrameBurstStart',
+            )
+            self.set_feature('TriggerMode', 'Off')
+            applied['TriggerSource'] = self.set_feature('TriggerSource', line)
+            applied['TriggerActivation'] = self.set_feature(
+                'TriggerActivation',
+                activation,
+            )
+            applied['AcquisitionBurstFrameCount'] = self.set_feature(
+                'AcquisitionBurstFrameCount',
+                2,
+            )
+            applied['TriggerMode'] = self.set_feature('TriggerMode', 'On')
+            return applied
+
+        selector = self.optional('TriggerSelector')
+        if selector is not None and _enum_entry_available(
+            selector,
+            'FrameStart',
+        ):
+            applied['TriggerSelector'] = self.set_feature(
+                'TriggerSelector',
+                'FrameStart',
+            )
+        applied['TriggerMode'] = self.set_feature('TriggerMode', 'Off')
+        applied['TriggerSource'] = self.set_feature('TriggerSource', line)
+        applied['TriggerActivation'] = self.set_feature(
+            'TriggerActivation',
+            activation,
+        )
+        return applied
+
+    def _get_second_exposure(self) -> float:
+        rate_node = self.optional('ResultingFrameRate')
+        if rate_node is None:
+            rate_node = self.optional('ResultingFrameRateAbs')
+        if rate_node is None:
+            msg = f'{self.serial}: ResultingFrameRate is unavailable.'
+            raise ValueError(msg)
+
+        frame_rate = float(rate_node.value)
+        if frame_rate <= 0:
+            msg = f'{self.serial}: ResultingFrameRate must be positive.'
+            raise ValueError(msg)
+
+        return 1_000_000.0 / frame_rate
+
+    def _write_sequencer_exposure(self, exposure_us: float) -> None:
+        node = self.optional('ExposureTime')
+        if node is None:
+            msg = f'{self.serial}: ExposureTime is unavailable.'
+            raise ValueError(msg)
+
+        clamped = min(
+            max(float(exposure_us), float(node.min)),
+            float(node.max),
+        )
+        tolerance = _numeric_tolerance(node, default=1.0)
+        node.value = clamped
+        actual = float(node.value)
+        if not math.isclose(actual, clamped, abs_tol=tolerance):
+            msg = f'ExposureTime={clamped!r} read back {actual!r}.'
+            raise ValueError(msg)
+
+    def _setup_sequencer_exposure_1(self, exposure_us: float) -> None:
+        self.nodes.SequencerSetSelector.value = 0
+        self._write_sequencer_exposure(exposure_us)
+
+        self.nodes.SequencerPathSelector.value = 0
+        source = self.nodes.SequencerTriggerSource
+        if _enum_entry_available(source, 'SoftwareSignal1'):
+            source.value = 'SoftwareSignal1'
+        elif _enum_entry_available(source, 'Off'):
+            source.value = 'Off'
+
+        self.nodes.SequencerPathSelector.value = 1
+        source.value = 'FrameStart'
+        self.nodes.SequencerSetNext.value = 1
+
+        self.nodes.SequencerSetSave.execute()
+
+    def _setup_sequencer_exposure_2(self, exposure_us: float) -> None:
+        self.nodes.SequencerSetSelector.value = 1
+        self._write_sequencer_exposure(exposure_us)
+
+        self.nodes.SequencerPathSelector.value = 1
+        self.nodes.SequencerSetNext.value = 0
+
+        self.nodes.SequencerSetSave.execute()
+
+    def _setup_sequencer(self, exp1_us: float, exp2_us: float) -> None:
+        self._unlock_sequencer()
+        try:
+            missing = [
+                name
+                for name in _SEQUENCER_CONFIG_NODES
+                if self.optional(name) is None
+            ]
+            if missing:
+                names = ', '.join(missing)
+                msg = (
+                    f'{self.serial}: PIV sequencer requires unavailable '
+                    f'features ({names}).'
+                )
+                raise ValueError(msg)
+
+            self._setup_sequencer_exposure_1(exp1_us)
+            self._setup_sequencer_exposure_2(exp2_us)
+            start_set = self.optional('SequencerSetStart')
+            if start_set is not None:
+                start_set.value = 0
+        except Exception:
+            self._disable_sequencer()
+            raise
+
+        self._lock_sequencer()
+
+    def _set_exposure_1(self, exposure_us: float) -> None:
+        self._unlock_sequencer()
+        try:
+            self.nodes.SequencerSetSelector.value = 0
+            loader = self.optional('SequencerSetLoad')
+            if loader is not None:
+                loader.execute()
+            self._write_sequencer_exposure(exposure_us)
+            self.nodes.SequencerSetSave.execute()
+        except Exception:
+            self._disable_sequencer()
+            raise
+
+        self._lock_sequencer()
+
+    def check_capture_timing(
+        self,
+        assignment: dict,
+        mode: str,
+        interframe_us: int | float | None = None,
+    ) -> None:
+        if mode != 'double_exposure_ab':
+            return
+
+        profile = assignment.get('profile') or {}
+        timings = profile.get('timingByDepth') or {}
+        timing = timings.get(assignment['pixel_format']) or {}
+        gap = float(timing.get('minInterframeUs') or 0)
+        readout_us = self._get_second_exposure()
+        shutter_mode = assignment.get('shutter_mode', 'single')
+
+        if shutter_mode == 'single':
+            minimum = max(0.0, readout_us - gap)
+            exposure_us = float(assignment['exposure_us'])
+            if exposure_us < minimum:
+                slot = assignment['alias']
+                msg = (
+                    f'{slot} ({self.serial}) Exposure: double exposure '
+                    f'without PIV shutter requires at least {minimum:.1f} µs '
+                    f'for the current ROI and bit depth (got '
+                    f'{exposure_us:g} µs).'
+                )
+                raise ValueError(msg)
+            return
+
+        if shutter_mode == 'piv_adjustable' and interframe_us is not None:
+            maximum = gap + readout_us
+            if float(interframe_us) > maximum:
+                slot = assignment['alias']
+                msg = (
+                    f'{slot} ({self.serial}) Timing: interframe time '
+                    f'{interframe_us:g} µs exceeds the second exposure '
+                    f'window ({maximum:.1f} µs for the current ROI and bit '
+                    'depth).'
+                )
+                raise ValueError(msg)
+
     @property
     def exposure_us(self) -> float:
         return self.nodes.ExposureTime.value
@@ -425,9 +841,6 @@ class GenICamAdapter(CameraAdapter):
     @property
     def pixel_format(self) -> str:
         return self.nodes.PixelFormat.value
-
-    def set_exposure(self, exposure_us: float) -> None:
-        self.set_feature('ExposureTime', exposure_us)
 
     def output(self) -> tuple[int, int, int]:
         return (
@@ -443,6 +856,7 @@ class GenICamAdapter(CameraAdapter):
         self.acquirer.start()
 
     def preview(self) -> Image.Image:
+        self._require_unlocked()
         checkpoint = len(self.undo)
         try:
             self.set_feature('TriggerMode', 'Off')
@@ -497,6 +911,11 @@ class GenTLStream:
         self.slot = assignment['alias']
         self.serial = assignment['serial']
         self.owns_session = adapter.acquirer is None
+        self.piv_burst = (
+            assignment.get('shutter_mode') == 'piv_adjustable'
+            and len(roles) > 1
+        )
+        self.burst_count = len(roles) if self.piv_burst else 1
         self.checkpoint = None
         self.reader = None
         self.events = deque()
@@ -505,6 +924,8 @@ class GenTLStream:
         self.counter_source = None
         self.baseline = None
         self.last_edge = 0
+        self.burst_phase = 0
+        self.frame_count = 0
         self.last_id = None
         self.intact = True
         self.finish_deadline = None
@@ -521,23 +942,30 @@ class GenTLStream:
     def _configure_counter(self, line, activation):
         adapter = self.adapter
         selector = adapter.optional('CounterSelector')
-        if selector is None or 'Counter1' not in selector.symbolics:
+        if selector is None or not _enum_entry_available(selector, 'Counter1'):
             return
 
         checkpoint = len(adapter.undo)
         self._set('CounterSelector', 'Counter1')
 
         source_node = adapter.optional('CounterEventSource')
-        sources = source_node.symbolics if source_node is not None else ()
-        source = line if line in sources else 'FrameStart'
+        has_line = (
+            source_node is not None
+            and _enum_entry_available(source_node, line)
+        )
+        has_frame = (
+            source_node is not None
+            and _enum_entry_available(source_node, 'FrameStart')
+        )
+        source = line if has_line else ('FrameStart' if has_frame else None)
         chunk_active = adapter.optional('ChunkModeActive')
-        if source not in sources or chunk_active is None:
+        if source is None or chunk_active is None:
             adapter.restore(checkpoint)
             return
 
         self._set('ChunkModeActive', True)
         chunks = adapter.optional('ChunkSelector')
-        if chunks is None or 'CounterValue' not in chunks.symbolics:
+        if chunks is None or not _enum_entry_available(chunks, 'CounterValue'):
             adapter.restore(checkpoint)
             return
 
@@ -550,7 +978,7 @@ class GenTLStream:
             )
             if all(adapter.optional(name) is not None for name in required):
                 self._set('CounterEventActivation', activation)
-            elif 'FrameStart' in sources:
+            elif has_frame:
                 source = 'FrameStart'
                 self._set('CounterEventSource', source)
             else:
@@ -568,17 +996,33 @@ class GenTLStream:
     def _on_overtrigger(self, node, context):
         self.events.append(StreamEvent.OVERTRIGGER)
 
-    def _configure_events(self):
+    def _configure_events(self, *, burst: bool = False):
         acquirer = self.adapter.acquirer
         acquirer.add_callback(
             acquirer.Events.INCOMPLETE_BUFFER,
             _IncompleteBuffer(self.events),
         )
         selector = self.adapter.optional('EventSelector')
-        if (
-            selector is None
-            or 'FrameStartOvertrigger' not in selector.symbolics
-        ):
+        if selector is None:
+            return
+
+        candidates = (
+            (
+                (
+                    'FrameBurstStartOvertrigger',
+                    'EventFrameBurstStartOvertriggerData',
+                ),
+                ('FrameStartOvertrigger', 'EventFrameStartOvertriggerData'),
+            )
+            if burst
+            else (('FrameStartOvertrigger', 'EventFrameStartOvertriggerData'),)
+        )
+        chosen = None
+        for event_name, data_node in candidates:
+            if _enum_entry_available(selector, event_name):
+                chosen = (event_name, data_node)
+                break
+        if chosen is None:
             return
 
         # Harvester 1.4.3 exposes remote registration status only through
@@ -588,12 +1032,13 @@ class GenTLStream:
         if monitor is None or not monitor.is_running():
             return
 
-        self._set('EventSelector', 'FrameStartOvertrigger')
+        event_name, data_node = chosen
+        self._set('EventSelector', event_name)
         if self.adapter.optional('EventNotification') is None:
             return
 
         self.event_token = remote.register_node_callback(
-            node_name='EventFrameStartOvertriggerData',
+            node_name=data_node,
             callback=self._on_overtrigger,
         )
         if self.event_token is not None:
@@ -612,29 +1057,64 @@ class GenTLStream:
         line = self.assignment['trigger_input']
         rising = self.assignment['trigger_edge'] == 'rising'
         activation = 'RisingEdge' if rising else 'FallingEdge'
-        if self.assignment.get('shutter_mode') != 'piv_fixed':
-            self._set('ExposureTime', self.assignment['exposure_us'])
+        exp1_us = self.assignment['exposure_us']
+        adapter.set_exposure(exp1_us)
+        self.diagnostics['settings']['ExposureTime'] = adapter.exposure_us
 
-        self._set('TriggerMode', 'Off')
-        self._set('TriggerSource', line)
-        self._set('TriggerActivation', activation)
-        self._configure_counter(line, activation)
-        self._configure_events()
+        if len(self.roles) > 1:
+            adapter.check_capture_timing(
+                self.assignment,
+                'double_exposure_ab',
+                self.assignment.get('interframe_us'),
+            )
 
-        has_pair_identity = self.identifies_trigger_edges or (
-            self.counter_source and self.diagnostics['overtrigger_supported']
-        )
-        if len(self.roles) > 1 and not has_pair_identity:
-            msg = f'{self.serial}: cannot identify A/B trigger order.'
-            raise ValueError(msg)
+        if self.piv_burst:
+            exp2_us = adapter._get_second_exposure()
+            applied = adapter._set_trigger_pin(line, activation, burst=True)
+            self.diagnostics['settings'].update(applied)
+            self._configure_counter(line, activation)
+            self._configure_events(burst=True)
 
-        self._set('TriggerMode', 'On')
+            has_pair_identity = self.identifies_trigger_edges or (
+                self.counter_source
+                and self.diagnostics['overtrigger_supported']
+            )
+            if not has_pair_identity:
+                msg = f'{self.serial}: cannot identify A/B trigger order.'
+                raise ValueError(msg)
+
+            adapter._setup_sequencer(exp1_us, exp2_us)
+            self.diagnostics['settings']['SequencerMode'] = 'On'
+            self.diagnostics['settings']['SequencerExposure1Us'] = exp1_us
+            self.diagnostics['settings']['SequencerExposure2Us'] = exp2_us
+            wait_candidates = ('FrameBurstTriggerWait', 'FrameTriggerWait')
+        else:
+            applied = adapter._set_trigger_pin(line, activation, burst=False)
+            self.diagnostics['settings'].update(applied)
+            self._configure_counter(line, activation)
+            self._configure_events(burst=False)
+
+            has_pair_identity = self.identifies_trigger_edges or (
+                self.counter_source
+                and self.diagnostics['overtrigger_supported']
+            )
+            if len(self.roles) > 1 and not has_pair_identity:
+                msg = f'{self.serial}: cannot identify A/B trigger order.'
+                raise ValueError(msg)
+
+            self._set('TriggerMode', 'On')
+            wait_candidates = ('FrameTriggerWait',)
+
         status = adapter.optional('AcquisitionStatusSelector')
-        self.check_ready = (
-            status is not None and 'FrameTriggerWait' in status.symbolics
-        )
+        wait_status = None
+        if status is not None:
+            for candidate in wait_candidates:
+                if _enum_entry_available(status, candidate):
+                    wait_status = candidate
+                    break
+        self.check_ready = wait_status is not None
         if self.check_ready:
-            self._set('AcquisitionStatusSelector', 'FrameTriggerWait')
+            self._set('AcquisitionStatusSelector', wait_status)
         self.output = adapter.output()
         if self.cancelled is not None and self.cancelled.is_set():
             return
@@ -662,7 +1142,7 @@ class GenTLStream:
             deadline = time.monotonic() + 1.5
             while not adapter.nodes.AcquisitionStatus.value:
                 if time.monotonic() >= deadline:
-                    msg = f'{self.serial}: FrameTriggerWait timed out.'
+                    msg = f'{self.serial}: trigger wait timed out.'
                     raise TimeoutError(msg)
                 time.sleep(0.001)
 
@@ -725,8 +1205,53 @@ class GenTLStream:
         pixels = _copy_image(buffer, self.output)
         frame_id = _buffer_info(buffer, 'frame_id')
         timestamp = _buffer_info(buffer, 'timestamp')
-        edge = self.last_edge + 1
 
+        if self.piv_burst and self.identifies_trigger_edges:
+            expected_edge = (
+                self.last_edge + 1
+                if self.burst_phase == 0
+                else self.last_edge
+            )
+            edge = expected_edge
+            if self.counter_source:
+                try:
+                    count = self._chunk_count()
+                    if self.baseline is None:
+                        self.baseline = count - 1
+                    edge = count - self.baseline
+                except Exception as error:
+                    self.intact = False
+                    self.events.append(StreamEvent.OVERFLOW)
+                    self.diagnostics['counter_error'] = str(error)
+
+            if edge != expected_edge:
+                self.intact = False
+                gap = edge > expected_edge
+                event = (
+                    StreamEvent.INPUT_GAP if gap else StreamEvent.OVERFLOW
+                )
+                self.events.append(event)
+            elif _frame_id_skipped(self.last_id, frame_id, buffer):
+                self.intact = False
+                self.events.append(StreamEvent.OVERFLOW)
+
+            self.last_id = frame_id
+            self.last_edge = max(self.last_edge, edge)
+            phase = self.burst_phase
+            self.burst_phase = (self.burst_phase + 1) % self.burst_count
+            self.frame_count += 1
+            if not self.intact:
+                return Frame(None, None, pixels, frame_id, timestamp)
+
+            return Frame(
+                edge,
+                self.roles[phase],
+                pixels,
+                frame_id,
+                timestamp,
+            )
+
+        edge = self.last_edge + 1
         if self.counter_source:
             try:
                 count = self._chunk_count()
@@ -749,6 +1274,7 @@ class GenTLStream:
 
         self.last_id = frame_id
         self.last_edge = max(self.last_edge, edge)
+        self.frame_count += 1
         if not self.intact:
             return Frame(None, None, pixels, frame_id, timestamp)
 
@@ -777,9 +1303,14 @@ class GenTLStream:
         if not self.cutoff:
             self._observe_input_edges()
 
+        expected_frames = (
+            self.input_edges * self.burst_count
+            if self.input_edges is not None
+            else None
+        )
         missing = (
-            self.input_edges is not None
-            and self.input_edges > self.last_edge
+            expected_frames is not None
+            and expected_frames > self.frame_count
         )
         if self.input_edges is None or missing:
             if time.monotonic() < self.finish_deadline:
@@ -830,7 +1361,10 @@ class GenTLStream:
                     self.event_token
                 )
                 self.event_token = None
-            if self.checkpoint is not None:
+            self.adapter._disable_sequencer()
+            if self.piv_burst:
+                self.adapter._reset_to_default()
+            elif self.checkpoint is not None:
                 self.adapter.restore(self.checkpoint)
         except Exception:
             self.adapter.close()

@@ -374,13 +374,13 @@ def _synchronizer(value, capture, files):
         int(profile.external_gate),
         ('disabled', 'active-high', 'active-low'),
     )
-    active = sum(edge != 'disabled' for edge in trigger)
-    if active != int(capture.trigger_mode == 'triggered'):
-        msg = (
-            'Enable one trigger input for hardware timing '
-            'and zero for free run.'
-        )
-        raise ProjectError(msg)
+    if capture.trigger_mode == 'triggered':
+        active = sum(edge != 'disabled' for edge in trigger)
+        if active != 1:
+            msg = 'Enable one trigger input for hardware timing.'
+            raise ProjectError(msg)
+    else:
+        trigger = ['disabled'] * len(trigger)
 
     signals = {
         key: value[key]
@@ -809,9 +809,13 @@ def _project_document(
         ('trigger', profile['externalTrigger']),
         ('gate', profile['externalGate']),
     ):
-        inputs[kind] = [getattr(sync, kind)] if supported else []
         if not supported:
+            inputs[kind] = []
             signals.pop(f'{kind}_voltages', None)
+        elif kind == 'trigger' and settings.trigger_mode == 'free':
+            inputs[kind] = ['disabled']
+        else:
+            inputs[kind] = [getattr(sync, kind)]
 
     if not profile['externalGate']:
         signals.pop('gated', None)

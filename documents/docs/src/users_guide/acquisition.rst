@@ -84,11 +84,9 @@ Every acquisition run follows a deterministic state machine:
 
 During capture, frames are buffered in RAM per camera after checking expected
 memory usage (against an 80% available-RAM budget on Windows and Linux). When
-the run finishes with retained frames, the browser offers **Review buffered
-capture** so you can inspect frames across cameras, mark unwanted samples
-with **Remove sample** / **Keep sample** on aligned runs, and write the
-selected TIFFs with **Close and save TIFFs**. The CLI saves eligible frames
-immediately after acquisition and device cleanup complete.
+the run finishes and devices close, eligible buffered frames are flushed
+automatically to lossless TIFF files on disk and indexed in ``frames.csv``
+before ``run.yaml`` is finalized.
 
 Two preferences control behavior when faults or operator stops occur:
 
@@ -108,7 +106,8 @@ automatically).
 Saved dataset structure
 -----------------------
 
-Each recorded capture creates a unique ``run_<id>/`` folder containing:
+Each recorded capture creates a unique ``run_yymmdd_hhmmss/`` folder
+containing:
 
 * ``experiment.yaml`` -- Frozen, resolved experiment plan and profiles.
 * ``run.yaml`` -- Final run report with UTC timestamps, counts, device
@@ -117,8 +116,8 @@ Each recorded capture creates a unique ``run_<id>/`` folder containing:
   slots, acquisition order, sample index, exposure role, device metadata, and
   interframe time.
 * ``images/`` -- Uncompressed 8-bit or 16-bit grayscale TIFFs stored in
-  either ``Per camera`` (``images/cam0/pair_000001_a.tif``) or
-  ``Single folder`` (``images/cam0_pair_000001_a.tif``) layout.
+  either ``Per camera`` (``images/cam0/img_000001_a.tif``) or
+  ``Single folder`` (``images/cam0_img_000001_a.tif``) layout.
 
 For complete schema details, see :doc:`../api_reference/experiment_yaml` and
 :doc:`../api_reference/dataset_format`.

@@ -14,17 +14,18 @@
   "adapter": "genicam",
   "triggerInput": 1,
   "triggerTtlWidthUs": 100,
-  "triggerDelayUs": 17,
   "minExposureUs": 100,
   "maxExposureUs": 1000000,
-  "defaultExposureUs": 300,
+  "defaultExposureUs": 6250,
   "pivShutter": false,
   "timingByDepth": {
     "Mono8": {
+      "triggerDelayUs": 18,
       "minInterframeUs": 65,
       "maxFrameRateHz": 160
     },
     "Mono12": {
+      "triggerDelayUs": 20,
       "minInterframeUs": 130,
       "maxFrameRateHz": 80
     }

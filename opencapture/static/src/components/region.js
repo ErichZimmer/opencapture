@@ -110,7 +110,6 @@ export async function showRegion(workspace, slot, save, trigger) {
     const hint = 'Coordinates start at zero in the top-left corner. Leave all four blank for the full frame.';
     section.append(header, grid, element('p', 'oc-message', hint));
     dialog.body.append(
-        element('p', 'oc-message', camera.deviceId),
         parameter('Exposure (µs)', exposure, defaultExposure),
         parameter('Bit Depth', depth, 'Mono8'),
         parameter('Gain (dB)', gain, 0),

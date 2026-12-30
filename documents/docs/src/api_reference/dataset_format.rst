@@ -1,12 +1,13 @@
 Dataset and Frame Index Format
 ==============================
 
-Each recorded capture creates a uniquely named ``run_<id>/`` directory under
-the validated destination containing four components:
+Each recorded capture creates a uniquely named ``run_yymmdd_hhmmss/``
+directory under the validated destination (appending ``_1``, ``_2``, ... on
+same-second collisions) containing four components:
 
 .. code-block:: text
 
-   run_<id>/
+   run_yymmdd_hhmmss/
      experiment.yaml
      run.yaml
      frames.csv
@@ -30,11 +31,11 @@ original sample values without software scaling or binning.
      - ``images/cam2/frame_000003.tif``
      - ``images/cam2_frame_000003.tif``
    * - ``A`` (Double Exposure)
-     - ``images/cam2/pair_000003_a.tif``
-     - ``images/cam2_pair_000003_a.tif``
+     - ``images/cam2/img_000003_a.tif``
+     - ``images/cam2_img_000003_a.tif``
    * - ``B`` (Double Exposure)
-     - ``images/cam2/pair_000003_b.tif``
-     - ``images/cam2_pair_000003_b.tif``
+     - ``images/cam2/img_000003_b.tif``
+     - ``images/cam2_img_000003_b.tif``
    * - Unresolved role (order 5)
      - ``images/cam2/unpaired_000005.tif``
      - ``images/cam2_unpaired_000005.tif``
@@ -82,12 +83,11 @@ row per committed TIFF:
   serials, and expected frame counts. It can be replayed directly with
   ``opencapture run``.
 * ``run.yaml`` (``schema_version: 1``) is created initially in the
-  ``Preparing`` state and replaced atomically after device drain, cleanup,
-  and any operator frame review. It records ``run_id``, ``capture_source``
+  ``Preparing`` state and replaced atomically after device drain, TIFF flush,
+  and cleanup complete. It records ``run_id``, ``capture_source``
   (``hardware``, ``simulated``, or ``unspecified``), ``state``, ``outcome``,
   UTC ``timestamps``, ``completed_samples`` and planned ``samples``,
   per-camera expected/received/saved/overtrigger counts,
   ``synchronizer_apply`` transcripts, ``camera_diagnostics``,
   ``terminal_confirmed``, ``stop_requested``, ``abort_source``, ``faults``,
-  ``buffer_in_ram``, ``review_pending``, ``discarded_frames``, and
-  ``removed_samples``.
+  ``buffer_in_ram``, and ``discarded_frames``.

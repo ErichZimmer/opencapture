@@ -45,7 +45,9 @@ def _camera_trigger_offsets(plan, shift):
     if roles == ('A', 'B') and len(offsets) == 1:
         # A native shutter opens B internally after Exposure 1 and the gap.
         interval = sequence['programmed_ab_spacing_us']
-        delay = plan['cameras'][0]['profile']['triggerDelayUs']
+        camera = plan['cameras'][0]
+        timing = camera['profile']['timingByDepth'][camera['pixel_format']]
+        delay = timing['triggerDelayUs']
         offsets.append((shift + delay + interval) / 1_000_000)
 
     return offsets

@@ -214,21 +214,22 @@ class CameraAdapter(ABC):
     Notes
     -----
     ``configure_output()`` delegates device-specific output steps to
-    protected hooks. Subclasses must implement the abstract hooks
-    ``_check_bit_depth(pixel_format)`` (select and verify the requested
-    unpacked format), ``_check_resolution()`` (return the full sensor
-    ``(width, height)`` in pixels for the active pixel format), and
-    ``_check_roi(roi, resolution)`` (apply and verify the crop, or restore
-    the full frame when ``roi`` is ``None``). ``_check_roi(roi, resolution)``
-    receives ``roi`` as ``None`` or a dict with ``'xStart'``, ``'yStart'``,
-    ``'xEnd'``, and ``'yEnd'`` keys and ``resolution`` as ``(width, height)``
-    from ``_check_resolution()``.
+    protected ``_check_*`` and ``_set_*`` hooks. Subclasses must implement
+    the abstract hooks ``_check_bit_depth(pixel_format)``,
+    ``_set_bit_depth(pixel_format)``, ``_check_resolution()`` (return the
+    full sensor ``(width, height)`` in pixels for the active pixel format),
+    ``_check_roi(roi, resolution)``, and ``_set_roi(roi, resolution)``.
+    ``roi`` is ``None`` or a dict with ``'xStart'``, ``'yStart'``,
+    ``'xEnd'``, and ``'yEnd'`` keys, and ``resolution`` is
+    ``(width, height)`` from ``_check_resolution()``.
 
     Subclasses may also override optional hooks when supported by hardware:
-    ``_enable_sensor_binning()`` to enable sensor binning,
-    ``_check_gain(gain_db)`` to configure manual gain in dB (the default
-    rejects nonzero gain), and ``_verify_binning()`` to confirm binning
-    state after output setup.
+    ``_check_binning(enabled)`` / ``_set_binning(enabled)`` /
+    ``_verify_binning()`` for sensor binning, ``_check_gain(gain_db)`` /
+    ``_set_gain(gain_db)`` for manual gain in dB (defaults reject nonzero
+    gain), ``_check_exposure(exposure_us)`` / ``_set_exposure(exposure_us)``
+    for exposure updates, and ``check_capture_timing(...)`` for live
+    readout-dependent timing checks.
     """
 
     @classmethod
@@ -278,6 +279,10 @@ class CameraAdapter(ABC):
         pass
 
     @abstractmethod
+    def _set_bit_depth(self, pixel_format: str) -> None:
+        pass
+
+    @abstractmethod
     def _check_resolution(self) -> tuple[int, int]:
         pass
 
@@ -289,14 +294,62 @@ class CameraAdapter(ABC):
     ) -> None:
         pass
 
-    def _enable_sensor_binning(self) -> None:
-        raise ValueError('Sensor Binning is unavailable on this adapter.')
+    @abstractmethod
+    def _set_roi(
+        self,
+        roi: dict | None,
+        resolution: tuple[int, int],
+    ) -> None:
+        pass
+
+    def _check_binning(self, enabled: bool) -> None:
+        if enabled:
+            msg = 'Sensor Binning is unavailable on this adapter.'
+            raise ValueError(msg)
+
+    def _set_binning(self, enabled: bool) -> None:
+        if enabled:
+            msg = 'Sensor Binning is unavailable on this adapter.'
+            raise ValueError(msg)
 
     def _check_gain(self, gain_db: float) -> None:
         if gain_db != 0:
             raise ValueError('This adapter does not support manual gain.')
 
+    def _set_gain(self, gain_db: float) -> None:
+        if gain_db != 0:
+            raise ValueError('This adapter does not support manual gain.')
+
+    def _check_exposure(self, exposure_us: float) -> None:
+        low, high = self.exposure_limits
+        if not low <= exposure_us <= high:
+            msg = f'Exposure {exposure_us} µs outside {low} to {high} µs.'
+            raise ValueError(msg)
+
+    def _set_exposure(self, exposure_us: float) -> None:
+        raise NotImplementedError
+
     def _verify_binning(self) -> None:
+        pass
+
+    def check_capture_timing(
+        self,
+        assignment: dict,
+        mode: str,
+        interframe_us: int | float | None = None,
+    ) -> None:
+        """
+        Validate live device timing limits for the configured capture mode.
+
+        Parameters
+        ----------
+        assignment : dict
+            Resolved camera assignment dictionary.
+        mode : str
+            Acquisition mode name (for example ``'double_exposure_ab'``).
+        interframe_us : int, float, or None, optional
+            Requested interframe pulse separation in microseconds.
+        """
         pass
 
     def configure_shutter(self, mode: str) -> None:
@@ -347,17 +400,22 @@ class CameraAdapter(ABC):
 
             if sensor:
                 field = 'Sensor Binning'
-                self._enable_sensor_binning()
+                self._check_binning(True)
+                self._set_binning(True)
 
             field = 'Bit depth'
             self._check_bit_depth(assignment['pixel_format'])
+            self._set_bit_depth(assignment['pixel_format'])
 
             field = 'Region of interest'
             resolution = self._check_resolution()
             self._check_roi(assignment.get('roi'), resolution)
+            self._set_roi(assignment.get('roi'), resolution)
 
             field = 'Gain'
-            self._check_gain(assignment.get('gain_db', 0))
+            gain_db = assignment.get('gain_db', 0)
+            self._check_gain(gain_db)
+            self._set_gain(gain_db)
 
             if sensor:
                 field = 'Sensor Binning'
@@ -461,7 +519,8 @@ class CameraAdapter(ABC):
         exposure_us : float
             Requested exposure duration in microseconds.
         """
-        raise NotImplementedError
+        self._check_exposure(exposure_us)
+        self._set_exposure(exposure_us)
 
     def preview(self) -> Image.Image:
         """

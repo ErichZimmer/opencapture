@@ -76,16 +76,6 @@
     margin: .75rem auto;
 }
 
-.oc-capture-review-fields {
-    display: flex;
-    flex-wrap: wrap;
-    gap: .5rem 1rem;
-}
-
-.oc-capture-review-fields input {
-    width: 6rem;
-}
-
 .oc-image-page {
     font-family: system-ui, sans-serif;
     margin: 2rem;

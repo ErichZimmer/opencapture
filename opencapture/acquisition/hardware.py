@@ -1,3 +1,4 @@
+import math
 from threading import Event
 
 from ..adapters.camera import CameraStream
@@ -10,19 +11,25 @@ __all__ = [
 ]
 
 
-def _apply_idle_camera_settings(adapter, camera):
+def _apply_idle_camera_settings(
+    adapter,
+    camera,
+    mode=None,
+    interframe_us=None,
+):
     adapter.configure_output(camera)
 
-    if camera.get('shutter_mode') == 'piv_fixed':
-        return
+    if camera.get('shutter_mode') != 'piv_fixed':
+        value = camera['exposure_us']
+        check_device_exposure(camera['alias'], value, adapter.exposure_limits)
+        adapter.set_exposure(value)
 
-    value = camera['exposure_us']
-    check_device_exposure(camera['alias'], value, adapter.exposure_limits)
-    adapter.set_exposure(value)
+        if not math.isclose(adapter.exposure_us, value, abs_tol=1e-3):
+            slot = camera['alias']
+            raise ValueError(f'{slot} did not accept {value} µs.')
 
-    if adapter.exposure_us != value:
-        slot = camera['alias']
-        raise ValueError(f'{slot} did not accept {value} µs.')
+    if mode is not None:
+        adapter.check_capture_timing(camera, mode, interframe_us)
 
 
 class HardwareDevices:
@@ -76,6 +83,8 @@ class HardwareDevices:
         self.camera_adapters = {}
         self.cancel_preparation = None
         self.roles = ()
+        self.capture_mode = None
+        self.interframe_us = None
         self.diagnostics = {}
         self.stop_status = None
         self.stopped = False
@@ -117,6 +126,8 @@ class HardwareDevices:
 
         self.cancel_preparation = stop_requested
         self.roles = plan['sequence']['frame_roles']
+        self.capture_mode = capture['mode']
+        self.interframe_us = capture.get('interframe_us')
         self.load_timing(plan['sequence'], stop_requested)
 
     def load_timing(
@@ -148,7 +159,12 @@ class HardwareDevices:
             try:
                 with self.idle_camera.open(camera):
                     try:
-                        _apply_idle_camera_settings(self.idle_camera, camera)
+                        _apply_idle_camera_settings(
+                            self.idle_camera,
+                            camera,
+                            plan['capture']['mode'],
+                            plan['capture'].get('interframe_us'),
+                        )
                     except Exception as error:
                         rejected = error
             except Exception as error:
@@ -193,8 +209,13 @@ class HardwareDevices:
                 adapter.exposure_limits,
             )
 
+        stream_assignment = (
+            {**assignment, 'interframe_us': self.interframe_us}
+            if self.interframe_us is not None
+            else assignment
+        )
         stream = adapter.create_stream(
-            assignment,
+            stream_assignment,
             self.roles,
             self.cancel_preparation,
         )

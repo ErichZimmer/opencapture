@@ -91,8 +91,16 @@ def _second_camera_entry(base_camera):
         'id': 'camera-mono12-matched',
         'name': 'Matched Mono12 Camera',
         'timingByDepth': {
-            'Mono8': {'minInterframeUs': 65, 'maxFrameRateHz': 160},
-            'Mono12': {'minInterframeUs': 65, 'maxFrameRateHz': 80},
+            'Mono8': {
+                'triggerDelayUs': 18,
+                'minInterframeUs': 65,
+                'maxFrameRateHz': 160,
+            },
+            'Mono12': {
+                'triggerDelayUs': 18,
+                'minInterframeUs': 65,
+                'maxFrameRateHz': 80,
+            },
         },
     }
     return {
@@ -291,6 +299,151 @@ class TestExperimentPlanningAPI(_IsolatedEnvTestCase):
                     self.assertIn('clock_params', plan['sequence'])
                     self.assertIn('pulse_params', plan['sequence'])
 
+    def test_free_run_disables_trigger_and_hardware_floors_period(
+        self,
+    ) -> None:
+        free_doc = _base_experiment_document()
+        free_doc['capture']['timing'] = 'free_run'
+        free_doc['capture']['repetition_frequency_hz'] = 10
+        free_doc['synchronizer']['trigger'] = ['rising']
+        free_plan = resolve_experiment(free_doc, self.roots).as_dict()
+        self.assertEqual(free_plan['synchronizer']['trigger'], ['disabled'])
+        self.assertEqual(
+            free_plan['sequence']['clock_params']['trigger_mode'],
+            'DIS',
+        )
+
+        hw_doc = _base_experiment_document()
+        hw_doc['capture']['timing'] = 'hardware'
+        hw_doc['capture']['repetition_frequency_hz'] = None
+        hw_doc['capture']['trigger_delay_us'] = 500
+        hw_doc['capture']['trigger_skips'] = 0
+        hw_doc['synchronizer']['trigger'] = ['rising']
+        # Jet sample uses a 15 Hz flashlamp YAG (< 80 Hz camera) -> 15 Hz.
+        hw_plan = resolve_experiment(hw_doc, self.roots).as_dict()
+        self.assertAlmostEqual(
+            hw_plan['sequence']['clock_params']['period'],
+            66_667 / 1_000_000,
+            places=6,
+        )
+
+        # Raise YAG fundamental above camera (80 Hz) -> camera 80 Hz wins.
+        hw_doc['synchronizer']['laser_profile']['fundamentalFrequencyHz'] = 200
+        cam_plan = resolve_experiment(hw_doc, self.roots).as_dict()
+        self.assertAlmostEqual(
+            cam_plan['sequence']['clock_params']['period'],
+            12_500 / 1_000_000,
+            places=6,
+        )
+
+        hw_doc['cameras'][0]['roi'] = {
+            'xStart': 0,
+            'yStart': 0,
+            'xEnd': 256,
+            'yEnd': 256,
+        }
+        hw_doc['synchronizer']['laser_profile']['fundamentalFrequencyHz'] = (
+            None
+        )
+        cropped_plan = resolve_experiment(hw_doc, self.roots).as_dict()
+        self.assertLess(
+            cropped_plan['sequence']['clock_params']['period'],
+            0.01,
+        )
+
+    def test_double_exposure_end_anchored_pulse_placement(self) -> None:
+        doc = _base_experiment_document()
+        cam = doc['cameras'][0]
+        cam['exposure_us'] = 200
+        cam['profile']['pivShutter'] = True
+        cam['profile']['fixedExposures'] = False
+        cam['profile']['pivExposure'] = {
+            'minExposureUs': 50,
+            'maxExposureUs': 1000,
+            'defaultExposureUs': 200,
+        }
+        cam['profile']['timingByDepth'] = {
+            'Mono8': {
+                'triggerDelayUs': 18,
+                'minInterframeUs': 90,
+                'maxFrameRateHz': 60,
+                'maxPivRateHz': 30,
+            },
+            'Mono12': {
+                'triggerDelayUs': 25,
+                'minInterframeUs': 130,
+                'maxFrameRateHz': 30,
+                'maxPivRateHz': 15,
+            },
+        }
+        doc['synchronizer']['laser_profile'] = {
+            'id': 'test-diode',
+            'name': 'Test Diode',
+            'kind': 'diode',
+            'minSeparationUs': 10,
+            'maxSeparationUs': None,
+            'minDurationUs': 1,
+            'maxDurationUs': 500,
+            'minFrequencyHz': 1,
+            'maxFrequencyHz': 30,
+        }
+        doc['synchronizer']['outputs'] = [
+            'diode-1',
+            'camera-0',
+            'unassigned',
+            'unassigned',
+            'unassigned',
+            'unassigned',
+            'unassigned',
+            'unassigned',
+        ]
+        doc['capture']['diode_pulse_duration_us'] = 100
+        doc['capture'].pop('pulse_energy_percent', None)
+
+        for spacing in (190, 500):
+            with self.subTest(interframe_us=spacing):
+                case = json.loads(json.dumps(doc))
+                case['capture']['interframe_us'] = spacing
+                plan = resolve_experiment(case, self.roots).as_dict()
+                events = plan['sequence']['events_per_sample']
+                cam_events = [e for e in events if e['camera_outputs']]
+                light_events = [
+                    e for e in events if e['illumination_output'] is not None
+                ]
+
+                self.assertEqual(len(cam_events), 1)
+                self.assertEqual(cam_events[0]['offset_us'], 0)
+                self.assertEqual(len(light_events), 2)
+                # Frame 1 closes at delay(18) + exp1(200) = 218; width = 100.
+                self.assertEqual(light_events[0]['offset_us'], 118)
+                self.assertEqual(light_events[1]['offset_us'], 118 + spacing)
+
+        # Switching to Mono12 uses Mono12 triggerDelayUs (25 -> 125 start).
+        mono12_case = json.loads(json.dumps(doc))
+        mono12_case['cameras'][0]['pixel_format'] = 'Mono12'
+        mono12_case['capture']['interframe_us'] = 250
+        mono12_plan = resolve_experiment(mono12_case, self.roots).as_dict()
+        mono12_lights = [
+            e
+            for e in mono12_plan['sequence']['events_per_sample']
+            if e['illumination_output'] is not None
+        ]
+        self.assertEqual(mono12_lights[0]['offset_us'], 125)
+        self.assertEqual(mono12_lights[1]['offset_us'], 375)
+
+        # Clipping before Frame 2 opens (180 < 90 + 100) must fail.
+        too_short = json.loads(json.dumps(doc))
+        too_short['capture']['interframe_us'] = 180
+        with self.assertRaises(ProjectError):
+            resolve_experiment(too_short, self.roots)
+
+        # Pulse wider than Frame 1 exposure (250 > 200) must fail.
+        too_wide = json.loads(json.dumps(doc))
+        too_wide['capture']['diode_pulse_duration_us'] = 250
+        too_wide['capture']['interframe_us'] = 400
+        with self.assertRaises(ProjectError):
+            resolve_experiment(too_wide, self.roots)
+
     def test_reject_duplicate_camera_aliases_and_serials(self) -> None:
         doc = _base_experiment_document()
         cam0 = doc['cameras'][0]
@@ -344,7 +497,7 @@ class TestExperimentPlanningAPI(_IsolatedEnvTestCase):
             ),
             (
                 'ab_spacing_too_wide',
-                lambda d: d['capture'].update(interframe_us=700),
+                lambda d: d['capture'].update(interframe_us=7000),
             ),
         ]
 
@@ -437,6 +590,10 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
             image_layout='Per camera',
         )
         dataset = RunDataset(per_cam_plan, self.roots)
+        self.assertRegex(
+            dataset.folder.name,
+            r'^run_\d{6}_\d{6}(?:_\d+)?$',
+        )
 
         p0 = dataset.save_frame(
             pixels_u8,
@@ -459,11 +616,11 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
 
         self.assertEqual(
             p0.relative_to(dataset.folder),
-            Path('images', 'cam0', 'pair_000001_a.tif'),
+            Path('images', 'cam0', 'img_000001_a.tif'),
         )
         self.assertEqual(
             p1.relative_to(dataset.folder),
-            Path('images', 'cam1', 'pair_000001_a.tif'),
+            Path('images', 'cam1', 'img_000001_a.tif'),
         )
 
         loaded_u8 = read_frame(p0)
@@ -475,7 +632,7 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
 
         meta0 = _read_tiff_metadata(p0)
         meta1 = _read_tiff_metadata(p1)
-        self.assertEqual(meta0['path'], 'images/cam0/pair_000001_a.tif')
+        self.assertEqual(meta0['path'], 'images/cam0/img_000001_a.tif')
         self.assertEqual(meta0['camera_slot'], 'cam0')
         self.assertEqual(meta0['pixel_format'], 'Mono8')
         self.assertEqual(meta0['device_frame_id'], 101)
@@ -486,7 +643,7 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
         columns, rows = _read_csv_rows(dataset.folder / 'frames.csv')
         self.assertEqual(columns, EXPECTED_INDEX_COLUMNS)
         self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[0]['path'], 'images/cam0/pair_000001_a.tif')
+        self.assertEqual(rows[0]['path'], 'images/cam0/img_000001_a.tif')
         self.assertEqual(rows[0]['interframe_us'], '500')
         self.assertEqual(rows[1]['device_frame_id'], '201')
         self.assertEqual(rows[1]['device_timestamp_ticks'], '10005')
@@ -587,7 +744,7 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
 
         dataset.close()
         self.assertTrue(dataset.closed)
-        updated_report = {**report, 'review_pending': False}
+        updated_report = {**report, 'outcome': 'success'}
         dataset.write_yaml('run.yaml', updated_report)
         self.assertTrue(dataset.report_matches(updated_report))
 
@@ -742,51 +899,28 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                 self.assertEqual(controller.snapshot(run_id), final)
                 self.assertEqual(final.state, 'Finalized')
                 self.assertEqual(final.outcome, 'success')
-                self.assertTrue(final.review_pending)
-                self.assertTrue(final.uses_project)
+                self.assertFalse(final.uses_project)
                 self.assertEqual(final.completed_samples, 3)
                 self.assertEqual(final.samples, 3)
                 self.assertFalse(final.cleanup_required)
                 self.assertFalse(final.report_pending)
                 self.assertTrue(final.terminal_confirmed)
                 self.assertEqual(final.faults, ())
-                self.assertEqual(final.buffered_frames, expected_frames)
+                self.assertEqual(final.buffered_frames, 0)
+                self.assertIsNotNone(final.first_image)
 
                 counts = final.cameras[0]
                 self.assertIsInstance(counts, CameraCounts)
                 self.assertEqual(counts.expected, expected_frames)
                 self.assertEqual(counts.received, expected_frames)
-                self.assertEqual(counts.saved, 0)
+                self.assertEqual(counts.saved, expected_frames)
                 self.assertEqual(counts.overtriggers, 0)
 
-                review = controller.review(run_id)
-                self.assertEqual(review['samples'], 3)
-                self.assertEqual(review['roles'], roles)
-                self.assertTrue(review['aligned'])
-                self.assertEqual(
-                    review['cameras'],
-                    [{'slot': 'cam0', 'last_frame': expected_frames}],
+                run_dir = Path(final.output_directory)
+                self.assertRegex(
+                    run_dir.name,
+                    r'^run_\d{6}_\d{6}(?:_\d+)?$',
                 )
-
-                frame_one = controller.review_frame(run_id, 'cam0', 1)
-                self.assertIsInstance(frame_one, np.ndarray)
-                self.assertEqual(
-                    controller.review_pixel_format(run_id, 'cam0'),
-                    'Mono8',
-                )
-                with self.assertRaises(ProjectError) as missing:
-                    controller.review_frame(run_id, 'cam0', 999)
-                self.assertEqual(missing.exception.status, 404)
-
-                saved_snap = controller.save_review(run_id, [2])
-                retained_frames = expected_frames - len(roles)
-                self.assertFalse(saved_snap.review_pending)
-                self.assertFalse(saved_snap.uses_project)
-                self.assertEqual(saved_snap.buffered_frames, 0)
-                self.assertEqual(saved_snap.cameras[0].saved, retained_frames)
-                self.assertIsNotNone(saved_snap.first_image)
-
-                run_dir = Path(saved_snap.output_directory)
                 reloaded = load_experiment(
                     run_dir / 'experiment.yaml',
                     self.roots,
@@ -798,21 +932,20 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                 )
                 self.assertEqual(report['outcome'], 'success')
                 self.assertEqual(report['capture_source'], 'simulated')
-                self.assertFalse(report['review_pending'])
-                self.assertEqual(report['removed_samples'], [2])
+                self.assertNotIn('review_pending', report)
 
                 columns, rows = _read_csv_rows(run_dir / 'frames.csv')
                 self.assertEqual(columns, EXPECTED_INDEX_COLUMNS)
-                self.assertEqual(len(rows), retained_frames)
+                self.assertEqual(len(rows), expected_frames)
                 self.assertEqual(
                     {row['sample'] for row in rows},
-                    {'1', '3'},
+                    {'1', '2', '3'},
                 )
                 for row in rows:
                     self.assertTrue((run_dir / row['path']).is_file())
 
                 first_disk = read_frame(run_dir / rows[0]['path'])
-                self.assertTrue(np.array_equal(first_disk, frame_one))
+                self.assertEqual(first_disk.ndim, 2)
 
     def test_operator_stop_discards_and_retains_incomplete_frames(
         self,
@@ -833,12 +966,9 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertEqual(aborted.outcome, 'abort')
         self.assertEqual(aborted.abort_source, 'operator')
         self.assertTrue(aborted.stop_requested)
-        self.assertFalse(aborted.review_pending)
         self.assertEqual(aborted.buffered_frames, 0)
+        self.assertEqual(aborted.cameras[0].saved, 0)
         self.assertGreaterEqual(aborted.discarded_frames, 1)
-        with self.assertRaises(ProjectError) as no_review:
-            controller.review('abort-discard')
-        self.assertEqual(no_review.exception.status, 404)
 
         retain_plan = self._plan(
             mode='single_exposure',
@@ -854,21 +984,13 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertEqual(retained.state, 'Finalized')
         self.assertEqual(retained.outcome, 'abort')
         self.assertEqual(retained.abort_source, 'operator')
-        self.assertTrue(retained.review_pending)
-        self.assertGreaterEqual(retained.buffered_frames, 1)
+        self.assertEqual(retained.buffered_frames, 0)
         self.assertEqual(retained.discarded_frames, 0)
+        self.assertGreaterEqual(retained.cameras[0].saved, 1)
 
-        review = controller.review('abort-retain')
-        self.assertFalse(review['aligned'])
-        with self.assertRaises(ProjectError):
-            controller.save_review('abort-retain', [1])
-
-        saved = controller.save_review('abort-retain', [])
-        self.assertFalse(saved.review_pending)
-        self.assertEqual(saved.buffered_frames, 0)
-        run_dir = Path(saved.output_directory)
+        run_dir = Path(retained.output_directory)
         _, rows = _read_csv_rows(run_dir / 'frames.csv')
-        self.assertEqual(len(rows), retained.buffered_frames)
+        self.assertEqual(len(rows), retained.cameras[0].saved)
         self.assertIn('unpaired_000001.tif', rows[0]['path'])
 
     def test_physical_start_ignores_short_software_start_timeout(self) -> None:
@@ -889,12 +1011,10 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertEqual(final.outcome, 'success')
         self.assertEqual(final.faults, ())
         self.assertEqual(final.completed_samples, 2)
-        self.assertTrue(final.review_pending)
+        self.assertEqual(final.buffered_frames, 0)
+        self.assertEqual(final.cameras[0].saved, 2)
 
-        saved = controller.save_review('physical-run', [])
-        self.assertEqual(saved.cameras[0].saved, 2)
-
-    def test_hardware_timing_capture_and_save_review(self) -> None:
+    def test_hardware_timing_capture_and_auto_flush(self) -> None:
         controller = self._controller()
         plan = self._plan(
             mode='double_exposure_ab',
@@ -910,23 +1030,17 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertEqual(final.faults, ())
         self.assertEqual(final.completed_samples, 3)
         self.assertTrue(final.terminal_confirmed)
-        self.assertTrue(final.review_pending)
-        self.assertEqual(final.buffered_frames, 6)
+        self.assertEqual(final.buffered_frames, 0)
+        self.assertEqual(final.cameras[0].saved, 6)
 
-        saved = controller.save_review('hardware-timing-run', [2])
-        self.assertFalse(saved.review_pending)
-        self.assertEqual(saved.buffered_frames, 0)
-        self.assertEqual(saved.cameras[0].saved, 4)
-
-        run_dir = Path(saved.output_directory)
+        run_dir = Path(final.output_directory)
         report = _load_yaml(
             (run_dir / 'run.yaml').read_text(encoding='utf-8')
         )
         self.assertEqual(report['outcome'], 'success')
-        self.assertEqual(report['removed_samples'], [2])
         _, rows = _read_csv_rows(run_dir / 'frames.csv')
-        self.assertEqual(len(rows), 4)
-        self.assertEqual({row['sample'] for row in rows}, {'1', '3'})
+        self.assertEqual(len(rows), 6)
+        self.assertEqual({row['sample'] for row in rows}, {'1', '2', '3'})
 
     def test_capture_buffer_and_snapshot_contracts(self) -> None:
         buf = CaptureBuffer(['cam0', 'cam1'])
@@ -972,7 +1086,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
             report_pending=False,
             first_image=None,
             buffered_frames=0,
-            review_pending=False,
             discarded_frames=0,
         )
         self.assertFalse(snap.uses_project)
@@ -1142,8 +1255,12 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             '    def _check_resolution(self):\n'
             '        return (640, 480)\n\n'
             '    def _check_bit_depth(self, pixel_format):\n'
+            '        pass\n\n'
+            '    def _set_bit_depth(self, pixel_format):\n'
             '        self.active_format = pixel_format\n\n'
             '    def _check_roi(self, roi, resolution):\n'
+            '        pass\n\n'
+            '    def _set_roi(self, roi, resolution):\n'
             '        self.applied_roi = (roi, resolution)\n\n'
             '    @property\n'
             '    def pixel_format(self):\n'
@@ -1336,7 +1453,6 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
         )
         self.assertEqual(report['outcome'], 'success')
         self.assertEqual(report['completed_samples'], 2)
-        self.assertFalse(report['review_pending'])
         self.assertEqual(report['capture_source'], 'simulated')
 
         columns, rows = _read_csv_rows(run_dir / 'frames.csv')
@@ -1360,6 +1476,399 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
         for key in ('devices', 'cameraDevices', 'issues', 'producers'):
             self.assertIn(key, inventory)
             self.assertIsInstance(inventory[key], list)
+
+
+class TestGenICamSequencerAdapter(unittest.TestCase):
+    def _build_fake_camera(self):
+        from unittest.mock import patch
+
+        from harvesters.util.pfnc import dict_by_names
+
+        mono8 = dict_by_names['Mono8']
+        registry = AdapterRegistry.available(STARTER)
+        module = registry.load('genicam')
+
+        class _Entry:
+            def __init__(self, available: bool = True) -> None:
+                self.available = available
+
+        class _EnumNode:
+            def __init__(self, value, symbolics, available_fn=None) -> None:
+                self._value = value
+                self.symbolics = tuple(symbolics)
+                self._available_fn = available_fn
+                self.available = True
+                self.int_map = {'Mono8': mono8}
+
+            @property
+            def value(self):
+                return self._value
+
+            @value.setter
+            def value(self, new_value) -> None:
+                if not self.get_entry_by_name(new_value).available:
+                    raise ValueError(f'{new_value} unavailable')
+                self._value = new_value
+
+            def get_entry_by_name(self, name):
+                if self._available_fn is not None:
+                    return _Entry(self._available_fn(name))
+                return _Entry(name in self.symbolics)
+
+            def get_int_value(self):
+                return self.int_map[self._value]
+
+        class _NumNode:
+            def __init__(self, value, low, high, inc=None) -> None:
+                self.value = value
+                self.min = low
+                self.max = high
+                self.inc = inc
+                self.available = True
+
+            def has_inc(self) -> bool:
+                return self.inc is not None
+
+        class _CmdNode:
+            def __init__(self, action, available_fn=None) -> None:
+                self._action = action
+                self._available_fn = available_fn
+
+            @property
+            def available(self) -> bool:
+                if self._available_fn is not None:
+                    return self._available_fn()
+                return True
+
+            def execute(self) -> None:
+                self._action()
+
+        class _NodeMap:
+            def __init__(self) -> None:
+                self.saved_sets = {}
+                self.saved_paths = {}
+                self.resets = 0
+                self.line_modes = {
+                    'Line1': ('Input',),
+                    'Line2': ('Output',),
+                    'Line4': ('Input', 'Output'),
+                }
+                self.SequencerMode = _EnumNode('Off', ('Off', 'On'))
+                self.SequencerConfigurationMode = _EnumNode(
+                    'Off',
+                    ('Off', 'On'),
+                )
+                self.SequencerSetSelector = _NumNode(0, 0, 1)
+                self.SequencerSetStart = _NumNode(0, 0, 1)
+                self.SequencerPathSelector = _NumNode(0, 0, 1)
+                self.SequencerTriggerSource = _EnumNode(
+                    'Off',
+                    ('Off', 'SoftwareSignal1', 'FrameStart'),
+                )
+                self.SequencerSetNext = _NumNode(0, 0, 1)
+                self.UserSetSelector = _EnumNode('Default', ('Default',))
+                self.AcquisitionMode = _EnumNode(
+                    'Continuous',
+                    ('Continuous',),
+                )
+                self.AcquisitionFrameRateEnable = _NumNode(False, False, True)
+                self.ResultingFrameRate = _NumNode(60.0, 1.0, 500.0)
+                self.ExposureMode = _EnumNode('Timed', ('Timed',))
+                self.ExposureAuto = _EnumNode('Off', ('Off', 'Continuous'))
+                self.ExposureTime = _NumNode(200.0, 20.0, 1_000_000.0, 1.0)
+                self.GainAuto = _EnumNode('Off', ('Off', 'Continuous'))
+                self.Gain = _NumNode(0.0, 0.0, 12.0, 0.1)
+                self.PixelFormat = _EnumNode('Mono8', ('Mono8', 'Mono10'))
+                self.Width = _NumNode(8, 2, 8, 2)
+                self.Height = _NumNode(4, 2, 4, 2)
+                self.OffsetX = _NumNode(0, 0, 6, 2)
+                self.OffsetY = _NumNode(0, 0, 2, 2)
+                self.LineSelector = _EnumNode(
+                    'Line1',
+                    ('Line1', 'Line2', 'Line4'),
+                )
+                self.LineMode = _EnumNode(
+                    'Input',
+                    ('Input', 'Output'),
+                    available_fn=lambda name: (
+                        name in self.line_modes[self.LineSelector.value]
+                    ),
+                )
+                self.TriggerSelector = _EnumNode(
+                    'FrameStart',
+                    ('FrameStart', 'FrameBurstStart'),
+                )
+                self.TriggerMode = _EnumNode('Off', ('Off', 'On'))
+                self.TriggerSource = _EnumNode(
+                    'Line1',
+                    ('Line1', 'Line4', 'Software'),
+                )
+                self.TriggerActivation = _EnumNode(
+                    'RisingEdge',
+                    ('RisingEdge', 'FallingEdge'),
+                )
+                self.AcquisitionBurstFrameCount = _NumNode(1, 1, 255, 1)
+                self.CounterSelector = _EnumNode('Counter1', ('Counter1',))
+                self.CounterEventSource = _EnumNode(
+                    'Line4',
+                    ('Line1', 'Line4', 'FrameStart'),
+                )
+                self.CounterEventActivation = _EnumNode(
+                    'RisingEdge',
+                    ('RisingEdge', 'FallingEdge'),
+                )
+                self.CounterValue = _NumNode(0, 0, 65535, 1)
+                self.CounterStatus = _EnumNode(
+                    'CounterActive',
+                    ('CounterActive',),
+                )
+                self.ChunkModeActive = _NumNode(False, False, True)
+                self.ChunkSelector = _EnumNode(
+                    'CounterValue',
+                    ('CounterValue',),
+                )
+                self.ChunkEnable = _NumNode(False, False, True)
+                self.ChunkCounterSelector = _EnumNode(
+                    'Counter1',
+                    ('Counter1',),
+                )
+                self.ChunkCounterValue = _NumNode(0, 0, 65535, 1)
+                self.AcquisitionStatusSelector = _EnumNode(
+                    'FrameBurstTriggerWait',
+                    ('FrameTriggerWait', 'FrameBurstTriggerWait'),
+                )
+                self.AcquisitionStatus = _NumNode(True, False, True)
+                self.EventSelector = _EnumNode(
+                    'FrameBurstStartOvertrigger',
+                    ('FrameBurstStartOvertrigger', 'FrameStartOvertrigger'),
+                )
+                self.EventNotification = _EnumNode('Off', ('Off', 'On'))
+                self.SequencerSetSave = _CmdNode(
+                    self._save_set,
+                    available_fn=lambda: (
+                        self.SequencerConfigurationMode.value == 'On'
+                    ),
+                )
+                self.SequencerSetLoad = _CmdNode(self._load_set)
+                self.UserSetLoad = _CmdNode(self._reset)
+                self.AcquisitionStop = _CmdNode(lambda: None)
+
+            def _save_set(self) -> None:
+                idx = int(self.SequencerSetSelector.value)
+                self.saved_sets[idx] = float(self.ExposureTime.value)
+                self.saved_paths[idx] = (
+                    int(self.SequencerPathSelector.value),
+                    self.SequencerTriggerSource.value,
+                    int(self.SequencerSetNext.value),
+                )
+
+            def _load_set(self) -> None:
+                idx = int(self.SequencerSetSelector.value)
+                if idx in self.saved_sets:
+                    self.ExposureTime.value = self.saved_sets[idx]
+
+            def _reset(self) -> None:
+                self.resets += 1
+                self.SequencerMode.value = 'Off'
+                self.SequencerConfigurationMode.value = 'Off'
+                self.TriggerMode.value = 'Off'
+                self.AcquisitionBurstFrameCount.value = 1
+
+        class _FakeBuffer:
+            def __init__(self, frame_id, edge_count, nodes) -> None:
+                self.payload_type = (
+                    module.gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE
+                )
+                self.pixel_format = mono8
+                self.width = 8
+                self.height = 4
+                self.padding_x = 0
+                self.image_offset = 0
+                self.tl_type = 'U3V'
+                self.frame_id = frame_id
+                self.timestamp = frame_id * 100
+                self._edge = edge_count
+                self._nodes = nodes
+                self.raw_buffer = bytes([frame_id % 256] * 32)
+                self.size_filled = len(self.raw_buffer)
+                self.parent = self
+
+            def queue_buffer(self, _buf) -> None:
+                pass
+
+        class _FakeAcquirer:
+            class Events:
+                INCOMPLETE_BUFFER = 'incomplete'
+
+            def __init__(self, nodes) -> None:
+                self.nodes = nodes
+                self.data_streams = [object()]
+                self.remote_device = self
+                self._module_event_monitor_thread_dict = {}
+                self.armed = False
+                self.queue = []
+
+            def add_callback(self, *_args) -> None:
+                pass
+
+            def remove_callback(self, *_args) -> None:
+                pass
+
+            def start(self) -> None:
+                self.armed = True
+
+            def stop(self) -> None:
+                self.armed = False
+
+            def destroy(self) -> None:
+                self.armed = False
+
+            def is_armed(self) -> bool:
+                return self.armed
+
+            def try_fetch(self, timeout=0.001, is_raw=True):
+                if not self.queue:
+                    return None
+                buf = self.queue.pop(0)
+                self.nodes.ChunkCounterValue.value = buf._edge
+                return buf
+
+        nodes = _NodeMap()
+        acquirer = _FakeAcquirer(nodes)
+        adapter = module.camera_adapter()
+        adapter.serial = '40192001'
+        adapter.acquirer = acquirer
+        adapter.nodes = nodes
+        is_avail = patch.object(
+            module.genapi,
+            'is_available',
+            lambda node: getattr(node, 'available', True),
+        )
+        return module, adapter, nodes, acquirer, _FakeBuffer, is_avail
+
+    def test_genicam_piv_sequencer_pins_checks_and_burst_stream(self) -> None:
+        module, adapter, nodes, acquirer, make_buf, is_avail = (
+            self._build_fake_camera()
+        )
+        assignment = {
+            'alias': 'cam0',
+            'serial': '40192001',
+            'pixel_format': 'Mono8',
+            'gain_db': 0,
+            'sensor_binning': False,
+            'roi': None,
+            'exposure_us': 200.0,
+            'trigger_input': 'Line4',
+            'trigger_edge': 'rising',
+            'shutter_mode': 'piv_adjustable',
+            'interframe_us': 500,
+            'profile': {
+                'timingByDepth': {
+                    'Mono8': {
+                        'triggerDelayUs': 3.4,
+                        'minInterframeUs': 90,
+                        'maxFrameRateHz': 60,
+                        'maxPivRateHz': 30,
+                    },
+                },
+            },
+        }
+
+        with is_avail:
+            with self.assertRaises(ValueError):
+                adapter.configure_shutter('piv_fixed')
+            adapter.configure_output(assignment)
+
+            self.assertEqual(adapter._get_pin_info('Line1'), 'input')
+            self.assertEqual(adapter._get_pin_info('Line2'), 'output')
+            self.assertEqual(adapter._get_pin_info('Line4'), 'both')
+            with self.assertRaises(ValueError):
+                adapter._set_trigger_pin('Line2', 'RisingEdge', burst=True)
+
+            # Live readout scales with ResultingFrameRate.
+            self.assertAlmostEqual(
+                adapter._get_second_exposure(),
+                1_000_000.0 / 60.0,
+                places=3,
+            )
+            nodes.ResultingFrameRate.value = 120.0
+            self.assertAlmostEqual(
+                adapter._get_second_exposure(),
+                1_000_000.0 / 120.0,
+                places=3,
+            )
+            nodes.ResultingFrameRate.value = 60.0
+
+            # Non-PIV double exposure rejects too-short exposure at runtime.
+            single_double = {**assignment, 'shutter_mode': 'single'}
+            with self.assertRaises(ValueError):
+                adapter.check_capture_timing(
+                    single_double,
+                    'double_exposure_ab',
+                    500,
+                )
+            single_ok = {**single_double, 'exposure_us': 16600.0}
+            adapter.check_capture_timing(
+                single_ok,
+                'double_exposure_ab',
+                500,
+            )
+
+            # PIV sequencer rejects interframe_us exceeding gap + readout.
+            with self.assertRaises(ValueError):
+                adapter.check_capture_timing(
+                    assignment,
+                    'double_exposure_ab',
+                    20000,
+                )
+
+            # Arm PIV burst stream and verify sequencer lock + burst pairing.
+            stream = adapter.create_stream(assignment, ('A', 'B'))
+            stream.arm()
+
+            self.assertTrue(adapter._check_lock())
+            self.assertEqual(nodes.AcquisitionBurstFrameCount.value, 2)
+            self.assertEqual(nodes.LineMode.value, 'Input')
+            self.assertAlmostEqual(nodes.saved_sets[0], 200.0, places=2)
+            self.assertAlmostEqual(
+                nodes.saved_sets[1],
+                1_000_000.0 / 60.0,
+                places=1,
+            )
+            self.assertEqual(nodes.saved_paths[0], (1, 'FrameStart', 1))
+            self.assertEqual(nodes.saved_paths[1], (1, 'FrameStart', 0))
+
+            # Direct writes fail while locked; _set_exposure_1 unlocks/relocks.
+            with self.assertRaises(RuntimeError):
+                adapter._set_exposure(250.0)
+            adapter._set_exposure_1(250.0)
+            self.assertTrue(adapter._check_lock())
+            self.assertAlmostEqual(nodes.saved_sets[0], 250.0, places=2)
+
+            # Two rising edges -> four frames (A/B for sample 1 and sample 2).
+            acquirer.queue.extend(
+                [
+                    make_buf(1, 1, nodes),
+                    make_buf(2, 1, nodes),
+                    make_buf(3, 2, nodes),
+                    make_buf(4, 2, nodes),
+                ]
+            )
+            nodes.CounterValue.value = 2
+            received = [stream.read() for _ in range(4)]
+            self.assertEqual(
+                [(frame.sample, frame.role) for frame in received],
+                [(1, 'A'), (1, 'B'), (2, 'A'), (2, 'B')],
+            )
+            self.assertIsNone(stream.read_event())
+
+            stream.finish()
+            self.assertEqual(stream.read(), module.StreamEvent.DRAINED)
+
+            resets_before = nodes.resets
+            stream.close()
+            self.assertFalse(adapter._check_lock())
+            self.assertGreater(nodes.resets, resets_before)
 
 
 if __name__ == '__main__':

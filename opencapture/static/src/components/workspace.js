@@ -176,6 +176,38 @@ function findDevice(records, id) {
     );
 }
 
+function fullRoiMaxRateHz(ws, captureMode) {
+    if (!ws) {
+        return null;
+    }
+
+    const limits = [];
+    const paired = captureMode === 'double_exposure_ab';
+    for (const camera of ws.project.cameras ?? []) {
+        const profile = findDevice(ws.opensync.cameraProfiles, camera.profileId);
+        const record = ws.cameraFiles?.[camera.slot];
+        const depth = record?.bitDepth ?? profile?.bitDepths?.[0];
+        const timing = profile?.timingByDepth?.[depth];
+        if (!timing) {
+            continue;
+        }
+
+        const rate = paired
+            ? (profile.pivShutter ? timing.maxPivRateHz : (timing.maxFrameRateHz ? timing.maxFrameRateHz / 2 : null))
+            : timing.maxFrameRateHz;
+        if (rate) {
+            limits.push(rate);
+        }
+    }
+
+    const laserMax = ws.assignedLaser?.maxFrequencyHz ?? ws.assignedLaser?.fundamentalFrequencyHz;
+    if (laserMax) {
+        limits.push(laserMax);
+    }
+
+    return limits.length ? Math.min(...limits) : null;
+}
+
 function deviceCard(key, command, symbol, name, description) {
     const button = htmlElement('button', 'ws-device');
     button.type = 'button';
@@ -362,7 +394,10 @@ export function mountWorkspace(element, actions) {
         acquisitionNumbers.repetitionFrequencyHz.disabled = triggered;
         acquisitionNumbers.triggerSkips.disabled = !triggered;
         acquisitionNumbers.triggerDelayUs.disabled = !triggered;
-        form.querySelector('#external-trigger-rate').hidden = !triggered;
+        const rateNotice = form.querySelector('#external-trigger-rate');
+        const maxRate = fullRoiMaxRateHz(snapshot, mode.value);
+        rateNotice.textContent = `Full ROI max trigger rate: ${maxRate ? `${maxRate} Hz` : 'unspecified'}`;
+        rateNotice.hidden = !triggered;
     }
 
     function restoreAcquisition(acquisition) {
@@ -671,20 +706,6 @@ export function mountWorkspace(element, actions) {
         snapshot = next;
         applyPreferences(next.project.preferences);
 
-        const profile = findDevice(next.opensync.profiles, next.project.synchronizer.profileId);
-        const minimum = profile?.minExternalRateHz;
-        const maximum = profile?.maxExternalRateHz;
-        let range = 'unspecified (Hz)';
-        if (minimum && maximum) {
-            range = `${minimum} to ${maximum} Hz`;
-        } else if (minimum) {
-            range = `at least ${minimum} Hz`;
-        } else if (maximum) {
-            range = `at most ${maximum} Hz`;
-        }
-
-        form.querySelector('#external-trigger-rate').textContent = `External Trigger rate — ${range}`;
-
         const diode = next.assignedLaser?.kind === 'diode';
         const energy = acquisitionNumbers.pulseEnergyPercent;
         const duration = acquisitionNumbers.diodePulseDurationUs;
@@ -704,6 +725,8 @@ export function mountWorkspace(element, actions) {
         if (restore) {
             restoreAcquisition(next.project.acquisition);
             acquisitionEdited = false;
+        } else {
+            syncCaptureControls();
         }
 
         // Keep the original revision when another session changes the settings under a local draft.

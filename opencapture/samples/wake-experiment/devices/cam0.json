@@ -3,7 +3,7 @@
   "profileId": "camera-a2a1920-160umbas",
   "slot": "cam0",
   "roi": null,
-  "exposureUs": 300,
+  "exposureUs": 6250,
   "bitDepth": "Mono8",
   "gainDb": 0,
   "sensorBinning": false

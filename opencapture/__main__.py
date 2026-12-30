@@ -208,13 +208,7 @@ def _run(parser, args):
     if snapshot.cleanup_required or snapshot.report_pending:
         snapshot = _finish_cleanup(controller, snapshot)
 
-    ready_to_save = not (snapshot.cleanup_required or snapshot.report_pending)
-    if snapshot.review_pending and ready_to_save:
-        try:
-            snapshot = controller.save_review(run_id, [])
-        except ProjectError as error:
-            print(str(error), file=sys.stderr)
-            snapshot = controller.snapshot(run_id)
+    ready = not (snapshot.cleanup_required or snapshot.report_pending)
 
     print(
         f'Finalized {snapshot.outcome} '
@@ -236,8 +230,7 @@ def _run(parser, args):
             file=sys.stderr,
         )
 
-    saved = ready_to_save and not snapshot.review_pending
-    return 0 if snapshot.outcome == 'success' and saved else 1
+    return 0 if snapshot.outcome == 'success' and ready else 1
 
 
 def _finish_cleanup(controller, snapshot):

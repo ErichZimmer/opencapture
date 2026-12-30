@@ -1,9 +1,7 @@
 from concurrent.futures import wait
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
-from ..validation import ProjectError
 from ._writer import (
     _DatasetWriter,
     _WriterDisconnected,
@@ -39,10 +37,6 @@ class _RunStorage:
         self.writer = None
         self.writer_closing = False
 
-    @property
-    def review_pending(self):
-        return self.buffer.count > 0
-
     def open_writer(self):
         self.writer = _DatasetWriter(self.dataset)
         try:
@@ -75,19 +69,16 @@ class _RunStorage:
                 if attempt:
                     raise
 
-        allocation_id = uuid4()
         try:
             self.dataset = self.run_metadata_io(
                 _allocate_dataset,
                 run.plan,
                 run.controller.roots,
                 image_layout,
-                allocation_id,
             )
         except Exception as error:
             parent = Path(run.document['destination']['path'])
-            intended = parent / f'run_{allocation_id.hex}'
-            msg = f'Could not allocate {intended}: {error}'
+            msg = f'Could not allocate run folder in {parent}: {error}'
             raise RuntimeError(msg) from error
 
         run.controller._publish(run.snapshot())
@@ -169,14 +160,9 @@ class _RunStorage:
 
         return True
 
-    def save_buffered(self, removed):
+    def save_buffered(self):
         run = self.run
         buffer = self.buffer
-        if buffer.removed is None:
-            buffer.removed = removed
-        elif buffer.removed != removed:
-            msg = 'Retry the save using the original sample selection.'
-            raise ProjectError(msg, 409)
 
         for camera in run.cameras:
             frames = buffer.frames[camera.slot]
@@ -185,7 +171,7 @@ class _RunStorage:
             for order, frame in frames.items():
                 sample_index, phase = divmod(order - 1, len(run.roles))
                 sample = sample_index + 1
-                if order <= camera.saved_through or sample in removed:
+                if order <= camera.saved_through:
                     continue
 
                 identity = {
@@ -214,15 +200,6 @@ class _RunStorage:
                 if self.first_image is None:
                     self.first_image = str(path)
 
-        report = run.report()
-        report['review_pending'] = False
-        try:
-            self.dataset.write_yaml('run.yaml', report)
-        except OSError:
-            if not self.dataset.report_matches(report):
-                raise
-
-        self.close_dataset()
         buffer.clear()
 
     def close_dataset(self):

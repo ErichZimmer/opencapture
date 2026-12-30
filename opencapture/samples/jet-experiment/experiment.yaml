@@ -22,7 +22,7 @@ cameras:
 - alias: cam0
   serial: '40192001'
   device_id: gentl-cti:demo:fixture.cti:USB3:40192001:Basler:40192001
-  exposure_us: 300
+  exposure_us: 6250
   profile:
     id: camera-a2a1920-160umbas
     name: a2A1920-160umBAS
@@ -37,16 +37,17 @@ cameras:
     adapter: genicam
     triggerInput: 1
     triggerTtlWidthUs: 100
-    triggerDelayUs: 17
     minExposureUs: 100
     maxExposureUs: 1000000
-    defaultExposureUs: 300
+    defaultExposureUs: 6250
     pivShutter: false
     timingByDepth:
       Mono8:
+        triggerDelayUs: 18
         minInterframeUs: 65
         maxFrameRateHz: 160
       Mono12:
+        triggerDelayUs: 20
         minInterframeUs: 130
         maxFrameRateHz: 80
   pixel_format: Mono8
