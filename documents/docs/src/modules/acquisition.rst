@@ -1,4 +1,4 @@
-Acquisition Controller
+Acquisition controller
 ======================
 
 Coordinate exclusive capture-host locking, synchronizer programming, camera

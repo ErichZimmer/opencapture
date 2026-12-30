@@ -1,28 +1,49 @@
-Hardware Adapters and GenTL CTI
+Hardware adapters and GenTL CTI
 ===============================
 
-Extend OpenCapture with custom camera or synchronizer adapters, or manage
-local GenTL producer bundles.
+Extend OpenCapture with custom camera or synchronizer drivers, or manage local
+GenTL producer bundles.
 
-Adapters are self-contained Python modules installed into
-``~/.opencapture/adapters/`` (via **Adapters -> Manage Adapters...** or
-``opencapture serve --install-adapter``) and verified against the state
-SHA-256 manifest before execution. Hardware-specific SDK imports and protocol
-logic stay encapsulated inside each adapter file:
+Writing custom adapters
+-----------------------
 
-* **Camera adapters** subclass :class:`~opencapture.adapters.camera.CameraAdapter`
-  (or :class:`~opencapture.adapters.genicam.GenICamAdapter` for GenICam/GenTL
-  cameras) and export the concrete class as ``camera_adapter``. Subclasses
-  implement zero-argument ``scan()``, ``create_stream()``, output check/set
-  hooks (``_check_bit_depth`` / ``_set_bit_depth``, ``_check_resolution``,
-  ``_check_roi`` / ``_set_roi``), and session methods. Adapters that also
-  consult managed app state (such as GenTL CTI bundles) may optionally define
-  ``from_state(state)`` and ``producer_paths(state)`` classmethods.
-* **Synchronizer adapters** subclass
+Adapters are standalone Python modules stored in ``~/.opencapture/adapters/``
+(installed via **Adapters → Manage Adapters...** or
+``opencapture serve --install-adapter``) and verified against the SHA-256
+manifest before loading. Keep all vendor SDK imports inside the adapter file.
+
+Built-in adapters:
+
+* ``generic_genicam.py`` — :class:`~opencapture.adapters.genicam.GenICamAdapter`
+  using Harvester 1.4.3 and 64-bit vendor GenTL ``.cti`` producers. Checks GPIO
+  pin direction before setting ``LineMode``, queries live frame rates across
+  SFNC node names, enables hardware chunk counters/events where supported, and
+  handles single-shutter and single-shutter double-pulse capture.
+* ``basler.py`` — Subclasses :class:`~opencapture.adapters.genicam.GenICamAdapter`
+  to add Basler's Path-0/Path-1 SFNC PIV burst sequencer.
+* ``opensync.py`` — Discovers OpenSync over USB CDC serial (VID/PID filter plus
+  ``*IDN?`` check), sends ``:PULS0`` through ``:PULS8`` SCPI commands with
+  ``:SYST:ERR?`` verification on every write, and manages arm, start, status
+  polling, and stop sequences.
+
+To add a new driver:
+
+* **Camera adapter** — Subclass
+  :class:`~opencapture.adapters.genicam.GenICamAdapter` (GenICam cameras needing
+  a vendor-specific sequencer) or
+  :class:`~opencapture.adapters.camera.CameraAdapter` (proprietary SDKs) and
+  export the concrete class as ``camera_adapter`` (plus a
+  :class:`~opencapture.adapters.camera.CameraStream` subclass if inheriting
+  from ``CameraAdapter``). Implement zero-argument ``scan()``, ``connect()`` /
+  ``close()``, paired ``_check_*`` / ``_set_*`` hooks (bit depth, resolution,
+  ROI, gain, exposure, optional binning), ``check_capture_timing()``, and
+  ``create_stream()``. Optionally define ``from_state(state)`` and
+  ``producer_paths(state)`` classmethods to read managed app state.
+* **Synchronizer adapter** — Subclass
   :class:`~opencapture.adapters.synchronizer.SynchronizerAdapter` and export
-  the concrete class as ``synchronizer_adapter``. ``load(clock_params,
-  pulse_params)`` receives the resolved OpenSync-format clock and per-channel
-  pulse dictionaries directly.
+  the concrete class as ``synchronizer_adapter``. Implement ``scan()``,
+  ``connect()`` / ``close()``, ``capabilities()``, ``load(clock_params,
+  pulse_params)``, ``arm()``, ``status()``, ``start()``, and ``stop()``.
 
 Camera adapter interface
 ------------------------

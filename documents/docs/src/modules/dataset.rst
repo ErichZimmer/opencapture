@@ -1,4 +1,4 @@
-Dataset Writer and Reader
+Dataset writer and reader
 =========================
 
 Write lossless grayscale TIFF datasets with atomic CSV frame indexing and

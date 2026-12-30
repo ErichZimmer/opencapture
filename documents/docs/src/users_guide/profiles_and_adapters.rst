@@ -1,172 +1,114 @@
-Equipment Profiles and Hardware Adapters
+Equipment profiles and hardware adapters
 ========================================
 
-OpenCapture separates **what a piece of hardware can do** (its *profile*) from
-**how the computer talks to it** (its *adapter*). Understanding this split is
-the key to setting up new cameras, lasers, or synchronizers cleanly and
-predicting how OpenCapture configures hardware during a run.
-
-Profiles vs. Adapters: How They Work Together
----------------------------------------------
-
-A **profile** is a declarative JSON specification stored in
-``~/.opencapture/profiles/`` (or ``OPENCAPTURE_PROFILE_ROOT``). It captures
-physical capabilities and timing constants from the manufacturer datasheet:
-sensor resolution, supported pixel formats, trigger input pin, trigger-to-
-exposure delay per bit depth, minimum interframe time, shutter mode, and
-maximum full-ROI frame rates. Profiles contain no driver code and require no
-connected hardware to edit or validate.
-
-An **adapter** is a self-contained Python module installed in
-``~/.opencapture/adapters/`` that translates OpenCapture's generic lifecycle
-calls (scan, connect, configure output, check timing, arm stream, read frames,
-close) into vendor SDK or hardware protocol calls—for example, GenICam/GenTL
-via Harvester for cameras, or SCPI over USB serial for OpenSync.
-
-During a laboratory workflow, profiles and adapters interact in three stages:
-
-1. **Discovery and assignment** -- The adapter's ``scan()`` method enumerates
-   connected hardware. When you assign a camera to a project slot, OpenCapture
-   uses the profile's bound adapter to open the camera briefly and verify that
-   its live sensor dimensions match the profile's ``resolutionX`` and
-   ``resolutionY``.
-2. **Offline timing and validation** -- Before hardware is ever touched,
-   OpenCapture reads the camera, laser, and synchronizer profiles to validate
-   exposure bounds, calculate illumination pulse offsets, plot timing diagrams
-   in **Utilities -> Visualize Timing**, and compute the **Full ROI max
-   trigger rate** and hardware trigger period floor.
-3. **Runtime configuration and verification** -- When you click **Send** or
-   **Start Capture**, OpenCapture instantiates the adapter named by each
-   profile and passes the resolved assignment record to it. The adapter runs
-   paired ``_check_*`` and ``_set_*`` hooks for bit depth, gain, binning, ROI,
-   trigger pin, and exposure, queries the camera's *live* readout rate for the
-   active ROI and bit depth, and executes ``check_capture_timing()`` to verify
-   that the requested exposures and interframe spacing are physically feasible
-   before arming the synchronizer.
+Profiles define hardware capabilities across every project on the capture
+host; device assignments bind specific physical cameras and synchronizers to
+one project. For the conceptual split between profiles and adapters, see
+:doc:`concepts`.
 
 .. warning::
 
-   **Back up custom camera user sets before using OpenCapture.** On both
-   ``connect()`` and ``close()``, the built-in GenICam adapter restores the
-   camera's factory ``Default`` user set (``UserSetSelector = Default``,
-   ``UserSetLoad``) so every run starts from a clean, deterministic hardware
-   state and leaves no lingering sequencer or trigger locks behind. Export any
-   custom camera settings with your vendor utility (such as Basler pylon
-   Viewer) before connecting the camera to OpenCapture.
+   Export any custom camera user sets with your vendor utility (such as Basler
+   pylon Viewer) before connecting a camera to OpenCapture. The built-in
+   GenICam adapter loads the camera's factory ``Default`` user set on both
+   connect and close so runs start from a known hardware state.
 
-Camera Profiles
----------------
+Manage camera profiles
+----------------------
 
-Open **Profiles -> Camera Profiles...** to create, edit, or duplicate camera
-definitions shared across all projects.
+Select **Profiles → Camera Profiles...** to create, duplicate, or edit shared
+camera definitions.
+
+.. figure:: ../_static/opencapture_profiles.png
+   :alt: Profiles menu dropdown showing Camera Profiles, Synchronizer Profiles, and Laser Profiles.
+   :class: opencapture-hero
+   :width: 55%
+   :align: center
+
+   The **Profiles** menu.
 
 .. figure:: ../_static/opencapture_profiles_camera.png
-   :alt: Camera Profiles dialog showing acA2500-60um resolution, supported bit depths, binning, gain, trigger, shutter, and timing by bit depth settings.
+   :alt: Camera Profiles dialog showing resolution, supported bit depths, binning, gain, trigger input, shutter mode, and per-bit-depth timing fields.
    :class: opencapture-hero
    :width: 76%
    :align: center
 
    The **Camera Profiles** editor.
 
-* **Profile name and Adapters** -- Identifies the camera model in dropdowns
-  and binds it to a camera adapter module (for example, ``Basler`` for
-  Basler PIV-sequencer cameras or ``Generic GenICam`` for single-shutter
-  GenICam cameras).
-* **Resolution (Resolution X / Y)** -- Full native sensor dimensions in
-  pixels. Checked against the physical sensor when assigning a camera to catch
-  mismatched profiles early.
-* **Supported bit depths** -- Unpacked monochrome formats the camera supports
-  (``Mono8`` is always included; enable ``Mono10`` or ``Mono12`` as supported
-  by the sensor).
-* **2x2 Binning** -- Enables or disables the **Sensor Binning** checkbox in
-  per-camera project settings.
-* **Gain (min / max dB)** -- Manual gain bounds enforced by the camera
-  parameter dialog and adapter validation.
-* **Trigger (Trigger input, TTL width)** -- Selects the physical GPIO line
-  number wired from the synchronizer (for example, ``4`` for ``Line4`` on
-  Basler ace U cameras, or ``2`` for ``Line2`` on Basler ace 2 cameras) and
-  the hardware trigger pulse duration (us) generated by OpenSync.
-* **Single shutter (Min / Max / Default exposure)** -- Exposure bounds (us)
-  used in Single Exposure, Autocorrelation, and non-PIV-shutter Double
-  Exposure modes.
-* **PIV shutter (Enable PIV shutter, Fixed exposures, Exposure 1 bounds)** --
-  Declares whether the camera supports hardware-sequenced double-shutter PIV
-  acquisition on a single external trigger, and whether Frame A's exposure
-  (``Exposure 1``) is fixed or adjustable within a dedicated range (typically
-  100--1000 us).
-* **Timing by bit depth** -- Per-pixel-format table defining four critical
-  sensor timing specifications:
+Enter values from your camera datasheet:
 
-  * ``Trigger to exposure delay (us)`` -- Internal hardware latency between
-    the rising trigger edge on the GPIO pin and the actual start of sensor
-    exposure (non-overlapped).
-  * ``Min interframe time (us)`` -- Minimum dead time (gap plus overlap
-    transition) between the end of Frame A and the start of Frame B.
-  * ``Max FPS · Single shutter`` -- Full-ROI maximum continuous frame rate
-    (Hz) at that bit depth.
-  * ``Max FPS · Double shutter`` -- Full-ROI maximum image-pair rate (Hz) in
-    PIV shutter mode (typically half of the single-shutter rate).
+.. list-table::
+   :widths: 28 72
+   :header-rows: 1
 
-Why timing is specified per bit depth
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   * - Field
+     - Description
+   * - **Profile name** / **Adapters**
+     - Dropdown label and driver binding (``Basler`` for PIV-sequencer Basler
+       cameras, ``Generic GenICam`` for single-shutter GenICam cameras).
+   * - **Resolution X / Y**
+     - Full native sensor dimensions in pixels. Verified against the live
+       camera during assignment.
+   * - **Supported bit depths**
+     - Unpacked monochrome formats (``Mono8`` is required; add ``Mono10`` or
+       ``Mono12`` as supported).
+   * - **2x2 Binning**
+     - Enables the **Sensor Binning** option in per-camera project settings.
+   * - **Gain (min / max dB)**
+     - Manual gain bounds enforced during configuration. Auto-gain is disabled
+       during capture.
+   * - **Trigger input / TTL width**
+     - Physical GPIO line number wired from the synchronizer (for example,
+       ``4`` for ``Line4``) and trigger pulse duration (µs).
+   * - **Single shutter**
+     - Min, max, and default exposure (µs) for single-shutter modes.
+   * - **PIV shutter**
+     - Enable only if the camera supports a hardware-sequenced double shutter
+       on one trigger. Set fixed or adjustable ``Exposure 1`` bounds (µs).
+   * - **Timing by bit depth**
+     - Per-format ``Trigger to exposure delay (µs)``, ``Min interframe time
+       (µs)``, ``Max FPS · Single shutter``, and ``Max FPS · Double shutter``.
 
-On modern CMOS and sCMOS sensors, switching between 8-bit, 10-bit, and 12-bit
-readout changes the ADC conversion clock and line timing. That affects not
-only maximum frame rate and interframe gap, but also the **trigger-to-exposure
-delay**—for example, Basler ace 2 cameras (Sony IMX392) shift from 18 us in
-``Mono8`` to 20 us in ``Mono12``, while Basler ace U cameras (PYTHON 5000)
-hold 3.4 us across ``Mono8`` and ``Mono10``. Because OpenCapture shifts the
-illumination pulses relative to the trigger edge by ``triggerDelayUs``,
-storing this delay per bit depth keeps laser pulses accurately aligned inside
-Frame A and Frame B whenever you switch bit depth.
+Shipped camera profiles:
 
-PIV Shutter vs. Single-Shutter Double Pulse
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.. list-table::
+   :widths: 22 14 14 10 12 14 14
+   :header-rows: 1
 
-OpenCapture supports two hardware strategies for Double Exposure (A/B) PIV,
-controlled by the profile's **PIV shutter** toggle:
+   * - Profile
+     - Adapter
+     - Sensor (px)
+     - Line
+     - PIV shutter
+     - Delay (µs)
+     - Min gap (µs)
+   * - ``acA2500-60um``
+     - ``Basler``
+     - 2592 × 2048
+     - ``Line4``
+     - Yes
+     - 3.4 (8/10-bit)
+     - 91 (8/10-bit)
+   * - ``a2A1920-160umPRO``
+     - ``Basler``
+     - 1920 × 1200
+     - ``Line2``
+     - Yes
+     - 18 (8-bit) / 20 (12-bit)
+     - 65 (8-bit) / 130 (12-bit)
+   * - ``a2A1920-160umBAS``
+     - ``Generic GenICam``
+     - 1920 × 1200
+     - ``Line1``
+     - No
+     - 18 (8-bit) / 20 (12-bit)
+     - 65 (8-bit) / 130 (12-bit)
 
-* **PIV shutter enabled** (for example, Basler ``acA2500-60um`` or
-  ``a2A1920-160umPRO`` using the ``Basler`` adapter) -- OpenSync emits
-  **one** trigger pulse per image pair. The ``Basler`` adapter subclasses
-  :class:`~opencapture.adapters.genicam.GenICamAdapter`, configures
-  ``FrameBurstStart`` with ``AcquisitionBurstFrameCount = 2``, and programs
-  Basler's two-step SFNC sequencer: Set 0 captures Frame A with your
-  configured short ``Exposure 1`` (for example, 200 us), and Set 1
-  automatically captures Frame B with an exposure equal to the camera's live
-  readout period (``1,000,000 / ResultingFrameRate`` us). Because Frame B's
-  exposure is queried live after applying ROI, bit depth, and binning, it
-  automatically tightens whenever you crop the ROI.
-* **PIV shutter disabled** (for example, Basler ``a2A1920-160umBAS`` using
-  ``Generic GenICam``, or high-speed cameras without an internal sequencer) --
-  OpenSync emits **two** ``FrameStart`` triggers per pair separated by
-  ``exposure_1 + minInterframeUs``. At runtime, the adapter verifies that the
-  configured exposure is long enough to cover sensor readout
-  (``exposure >= 1,000,000 / ResultingFrameRate - minInterframeUs``) so
-  Frame A finishes reading out before Frame B closes. This mirrors the
-  standard double-trigger strategy used for non-sequenced cameras in PIVlab.
+Manage synchronizer profiles
+----------------------------
 
-Starter camera profiles
-^^^^^^^^^^^^^^^^^^^^^^^
-
-OpenCapture ships with three starter camera profiles:
-
-* ``acA2500-60um`` -- Basler ace U (``Basler`` adapter, 2592x2048, ``Line4``,
-  PIV shutter enabled, 3.4 us trigger delay, 91 us min interframe, 40/20 Hz
-  Mono8, 20/10 Hz Mono10).
-* ``a2A1920-160umPRO`` -- Basler ace 2 Pro (``Basler`` adapter, 1920x1200,
-  ``Line2``, PIV shutter enabled, 18/20 us trigger delay, 65/130 us min
-  interframe, 160/80 Hz Mono8, 80/40 Hz Mono12).
-* ``a2A1920-160umBAS`` -- Basler ace 2 Basic (``Generic GenICam`` adapter,
-  1920x1200, ``Line1``, single-shutter double pulse without sequencer,
-  18/20 us trigger delay, 65/130 us min interframe, 160 Hz Mono8, 80 Hz
-  Mono12).
-
-Synchronizer Profiles
----------------------
-
-Open **Profiles -> Synchronizer Profiles...** to declare the channel layout
-and hardware timing boundaries of a pulse/delay generator.
+Select **Profiles → Synchronizer Profiles...** to define output channel count,
+external trigger/gate availability, and internal/external clock rate bounds.
 
 .. figure:: ../_static/opencapture_profiles_sync.png
    :alt: Synchronizer Profiles dialog showing OpenSync with 8 output channels, external trigger and gate checkboxes, and trigger rate limits.
@@ -176,57 +118,34 @@ and hardware timing boundaries of a pulse/delay generator.
 
    The **Synchronizer Profiles** editor.
 
-* **Profile name and Adapters** -- Display name and bound synchronizer driver
-  (default ``OpenSync``).
-* **Output channels** -- Number of independent hardware pulse outputs exposed
-  in **Devices -> Assign Synchronizers...** (8 for OpenSync).
-* **External trigger / External gate** -- Declares whether the hardware has
-  physical trigger and gate inputs, enabling the corresponding polarity and
-  threshold controls in device assignment and allowing **Triggered** capture
-  mode.
-* **Trigger rate limits (Internal / External min and max Hz)** -- Hardware
-  clock limits of the synchronizer itself (for example, 0.0625 Hz to 3.125 MHz
-  on OpenSync).
+The shipped ``OpenSync`` profile configures 8 output channels, external trigger
+and gate inputs, and a ``0.0625 Hz`` to ``3.125 MHz`` clock range.
 
-Synchronizer profiles ensure OpenCapture never generates a channel assignment
-or repetition rate outside what the pulse generator hardware can legally
-program. During PIV acquisition, the effective maximum trigger rate shown to
-the operator is governed by the slower of the assigned cameras and laser
-(full ROI), while the synchronizer profile guards the underlying internal clock
-divider and SCPI period bounds.
+Manage laser profiles
+---------------------
 
-Laser Profiles
---------------
-
-Open **Profiles -> Laser Profiles...** to define either a dual-cavity
-**Flashlamp** (Nd:YAG) laser or a **Diode** (pulsed LED/diode) illumination
-source.
+Select **Profiles → Laser Profiles...** and choose either **Flashlamp**
+(dual-cavity Nd:YAG) or **Diode** (pulsed LED or diode laser).
 
 .. figure:: ../_static/opencapture_profiles_laser_flashlamp.png
-   :alt: Laser Profiles dialog in Flashlamp mode showing pulse separation, dual-oscillator flashlamp and Q-switch delays, and repetition frequency.
+   :alt: Laser Profiles dialog in Flashlamp mode showing pulse separation, Oscillator 1 and 2 delays, and repetition frequency.
    :class: opencapture-hero
    :width: 72%
    :align: center
 
    The **Laser Profiles** editor (**Flashlamp** mode).
 
-* **Pulse separation (min / max us)** -- Allowed time between Cavity 1 and
-  Cavity 2 light pulses.
-* **Oscillator 1 & Oscillator 2 timing** -- Per-cavity ``Flashlamp TTL pulse
-  width``, ``Q-switch TTL pulse width``, ``Q-switch to light delay``, and
-  ``Lamp-to-Q-switch delay`` at both full power (100%) and low power (0%).
-* **Repetition frequency (Minimum / Fundamental Hz)** -- Minimum operating
-  rate and fundamental repetition frequency (for example, 15 Hz on a standard
-  flashlamp Nd:YAG) used to cap full-ROI trigger rates and hardware trigger
-  periods.
+For **Flashlamp** lasers (for example, shipped ``EverGreen 200``: 1 Hz minimum,
+15 Hz fundamental, 10 µs minimum separation, 135 µs full-power / 350 µs
+low-power lamp-to-Q-switch delay), enter:
 
-For flashlamp-pumped Nd:YAG lasers, output pulse energy is controlled by
-varying the delay between firing the flashlamp and opening the Q-switch
-relative to peak population inversion. OpenCapture linearly interpolates
-between the configured low-power and full-power lamp-to-Q-switch delays based
-on the **Pulse energy (%)** setting in **PIV Images**, then schedules the
-flashlamp trigger ahead of the Q-switch trigger and shifts ``T0``
-automatically so no pulse occurs at a negative timestamp.
+* **Pulse separation (min / max µs)** — Allowed spacing between Cavity 1 and
+  Cavity 2 light pulses.
+* **Oscillator 1 & Oscillator 2** — ``Flashlamp TTL pulse width``,
+  ``Q-switch TTL pulse width``, ``Q-switch to light delay``, and
+  ``Lamp-to-Q-switch delay`` at 100% (full power) and 0% (low power).
+* **Repetition frequency (Minimum / Fundamental Hz)** — Operating rate bounds
+  used to cap full-ROI trigger rates.
 
 .. figure:: ../_static/opencapture_profiles_laser_diode.png
    :alt: Laser Profiles dialog in Diode mode showing pulse separation, pulse duration, and repetition frequency limits.
@@ -236,97 +155,156 @@ automatically so no pulse occurs at a negative timestamp.
 
    The **Laser Profiles** editor (**Diode** mode).
 
-* **Pulse separation (min / max us)** -- Minimum recovery interval required
-  between consecutive pulses on the same diode channel (for example, 1 us on
-  OpenLDS).
-* **Pulse duration (min / max us)** -- Optional bounds on the **Diode pulse
-  duration (us)** entered in **PIV Images**.
-* **Repetition frequency (min / max Hz)** -- Optional frequency bounds (leave
-  blank for continuous-duty diode drivers where camera readout rate governs).
+For **Diode** illuminators (for example, shipped ``OpenLDS``: 1 µs minimum
+separation), enter:
 
-For diode and LED illuminators, optical energy per exposure is governed
-directly by the **Diode pulse duration (us)** rather than a Q-switch delay.
-OpenCapture checks that consecutive pulses on the same output channel always
-return LOW between pulses and fit cleanly inside their respective camera
-exposure windows.
+* **Pulse separation (min / max µs)** — Minimum recovery interval between
+  consecutive pulses on the same channel.
+* **Pulse duration (min / max µs)** — Optional optical pulse-width bounds.
+* **Repetition frequency (min / max Hz)** — Optional frequency limits. Leave
+  blank for continuous-duty drivers where camera readout rate sets the limit.
 
-Hardware Adapters
------------------
+Assign cameras and set sensor parameters
+----------------------------------------
 
-Open **Adapters -> Manage Adapters...** to inspect, replace, or add Python
-hardware driver modules.
-
-.. figure:: ../_static/opencapture_adapters_manage.png
-   :alt: Adapters dialog showing installed GenICam and OpenSync adapters, installed path, and Python file browser.
+.. figure:: ../_static/opencapture_devices.png
+   :alt: Devices menu dropdown showing Assign Cameras, Assign Synchronizers, and Discovery Details.
    :class: opencapture-hero
-   :width: 72%
+   :width: 55%
    :align: center
 
-   The **Adapters** management dialog.
+   The **Devices** menu.
 
-* **Adapter list** -- Shows all installed camera and synchronizer drivers
-  (shipped defaults: ``Basler``, ``Generic GenICam``, and ``OpenSync``).
-* **Installed path** -- Location of the verified Python module under
-  ``~/.opencapture/adapters/``.
-* **New Adapter / Browse...** -- Installs a new or updated ``.py`` adapter
-  file, validates that it exports the required class contract, copies it into
-  managed app state, and records its SHA-256 digest in
-  ``~/.opencapture/manifest.json``.
+1. Select **Devices → Assign Cameras...**.
 
-How adapters function
-^^^^^^^^^^^^^^^^^^^^^
+   .. figure:: ../_static/opencapture_devices_cam.png
+      :alt: Assign Cameras dialog showing a detected USB3 Basler acA2500-60um bound to profile acA2500-60um and slot cam0.
+      :class: opencapture-hero
+      :width: 72%
+      :align: center
 
-Every hardware adapter is an isolated Python module that encapsulates all
-vendor SDK imports and low-level communication so OpenCapture's core
-acquisition engine remains vendor-neutral:
+      The **Assign Cameras** dialog.
 
-* **Generic GenICam camera adapter** (``generic_genicam.py``) -- Exports
-  :class:`~opencapture.adapters.genicam.GenICamAdapter`, which uses Harvester
-  1.4.3 and 64-bit vendor GenTL ``.cti`` producers to discover USB3 Vision
-  and GigE Vision cameras, inspect GPIO pin directions (``input``,
-  ``output``, or ``both``) before configuring ``LineMode``, read live sensor
-  frame rates across vendor SFNC node names (``ResultingFrameRate``,
-  ``ResultingFrameRateAbs``, ``AcquisitionResultingFrameRate``, or
-  ``AcquisitionFrameRate.max``), enable hardware chunk counters and
-  overtrigger events where supported, and run single-shutter or
-  single-shutter double-pulse acquisition.
-* **Basler camera adapter** (``basler.py``) -- Subclasses
-  :class:`~opencapture.adapters.genicam.GenICamAdapter` to add Basler's
-  verified Path-0/Path-1 SFNC PIV burst sequencer on top of the shared
-  GenICam transport.
-* **OpenSync synchronizer adapter** (``opensync.py``) -- Discovers OpenSync
-  units over USB CDC serial (filtering by USB VID/PID and confirming ``*IDN?``
-  identity), translates OpenCapture's resolved clock and pulse dictionaries
-  into ``:PULS0``--``:PULS8`` SCPI commands with ``:SYST:ERR?`` error checks
-  on every write, manages arming (``:PULS0:STAT 1``), software start
-  (``:DEV:START``), status polling (``:DEV:STAT?``), and verified shutdown
-  (``:DEV:STOP`` and ``:PULS0:STAT 0``).
+2. Click **Refresh** to scan connected cameras under the host lock.
+3. For each camera you want to use, select a matching **Camera profile** and a
+   logical **Project slot** (``cam0`` through ``cam7``).
+4. Click **Save**.
 
-Writing custom adapters
-^^^^^^^^^^^^^^^^^^^^^^^
+   **Verify:** Under **Assigned Devices**, each bound camera shows
+   ``Profile matched``. If sensor dimensions differ from the profile,
+   assignment is rejected immediately.
 
-To integrate a non-GenICam camera SDK (such as a proprietary high-speed camera
-API) or another laboratory pulse generator (such as a Quantum Composers or
-Berkeley Nucleonics DDG), implement a standalone Python module subclassing the
-abstract base classes in the API reference:
+5. To tune per-project sensor parameters offline, click ``devices/camN.json`` in
+   the project tree and adjust:
 
-* **Custom camera adapter** -- Subclass
-  :class:`~opencapture.adapters.genicam.GenICamAdapter` (for GenICam/GenTL
-  cameras needing a vendor-specific PIV sequencer) or
-  :class:`~opencapture.adapters.camera.CameraAdapter` (for proprietary SDKs)
-  and export the concrete class as ``camera_adapter`` (along with a matching
-  :class:`~opencapture.adapters.camera.CameraStream` implementation when
-  subclassing ``CameraAdapter`` directly). Implement ``scan()``,
-  ``connect()`` / ``close()``, the paired ``_check_*`` and ``_set_*``
-  configuration hooks (bit depth, resolution, ROI, gain, exposure, and
-  optional binning), ``check_capture_timing()``, and ``create_stream()``.
-* **Custom synchronizer adapter** -- Subclass
-  :class:`~opencapture.adapters.synchronizer.SynchronizerAdapter` and export
-  the concrete class as ``synchronizer_adapter``. Implement ``scan()``,
-  ``connect()`` / ``close()``, ``capabilities()``, ``load(clock_params,
-  pulse_params)``, ``arm()``, ``status()``, ``start()``, and ``stop()``.
+   * **Exposure (µs)** — First-frame exposure time, bounded by the profile (and
+     by PIV exposure bounds when PIV shutter is enabled).
+   * **Bit Depth** — Unpacked format (``Mono8``, ``Mono10``, ``Mono12``). Also
+     selects the corresponding row in the profile's timing table.
+   * **Gain (dB)** — Manual gain within profile bounds.
+   * **Sensor Binning** — Optional 2×2 hardware binning (if enabled in the
+     profile).
+   * **Region of interest** — Inclusive ``xStart``/``yStart`` and exclusive
+     ``xEnd``/``yEnd`` in output pixels, or blank for full sensor. Reducing
+     vertical height speeds up readout on most CMOS sensors.
 
-Install the module through **Adapters -> Manage Adapters... -> New Adapter**
-(or ``opencapture serve --install-adapter``), then bind it to a camera or
-synchronizer profile in the **Profiles** menu. For full method signatures,
-return contracts, and error semantics, see :doc:`../modules/adapters`.
+Assign a synchronizer and wire outputs
+--------------------------------------
+
+1. Select **Devices → Assign Synchronizers...**.
+
+   .. figure:: ../_static/opencapture_devices_sync.png
+      :alt: Assign Synchronizer dialog showing a registered OpenSync device on COM6, EverGreen 200 laser profile, and output channel assignments.
+      :class: opencapture-hero
+      :width: 75%
+      :align: center
+
+      The **Assign Synchronizer** dialog.
+
+2. Locate your synchronizer under **Unregistered Devices**, confirm its serial
+   port and ``*IDN?`` identity string, select a **Device profile** (for
+   example, ``OpenSync``), and click **Register**.
+3. Select the **Laser profile** installed on your bench.
+
+.. warning::
+
+   Verify the **Output mode** (``LVTTL (3.3 V)`` vs. ``TTL (5 V)``) against
+   every connected camera GPIO and laser-controller datasheet before cabling
+   or saving live wiring. Driving a 3.3 V input with 5 V can permanently damage
+   the receiver; driving a 5 V input with 3.3 V can cause missed triggers.
+
+4. Map each physical BNC channel to its role (``cam0`` through ``cam7``,
+   ``Diode 1``, ``Flashlamp 1/2``, ``Q-switch 1/2``, or ``Unassigned``), set
+   its **Output mode**, and toggle **Gated** inhibit as needed.
+
+   Every assigned camera slot must be mapped to an output channel, and
+   double-exposure flashlamp runs require both oscillator flashlamp and
+   Q-switch outputs.
+
+5. If using external triggering or gating, set **External trigger** edge
+   polarity (``Disabled``, ``Rising``, or ``Falling``), **Gate** polarity
+   (``Disabled``, ``Active high``, or ``Active low``), and input voltage
+   thresholds.
+6. Click **Save** to write ``devices/opensync.json``.
+
+Inspect device discovery
+------------------------
+
+If a camera or synchronizer does not appear during assignment, select
+**Devices → Discovery Details...** (or run ``opencapture devices`` in a
+terminal).
+
+.. figure:: ../_static/opencapture_devices_discover.png
+   :alt: Device Discovery dialog showing a detected camera, OpenSync on COM6, and active GenTL producer paths.
+   :class: opencapture-hero
+   :width: 68%
+   :align: center
+
+   The **Device Discovery** dialog.
+
+The dialog lists detected devices with serial numbers and ports, active
+``.cti`` producer paths from ``GENICAM_GENTL64_PATH`` and
+``~/.opencapture/adapters/cti/``, and any adapter errors such as busy serial
+ports or missing runtime libraries. Click **Refresh** after fixing cabling or
+closing competing vendor software.
+
+Install hardware adapters
+-------------------------
+
+OpenCapture ships with three default adapters: ``Basler``, ``Generic GenICam``,
+and ``OpenSync``.
+
+.. figure:: ../_static/opencapture_adapters.png
+   :alt: Adapters menu dropdown showing Manage Adapters and shortcuts for GenICam and OpenSync.
+   :class: opencapture-hero
+   :width: 55%
+   :align: center
+
+   The **Adapters** menu.
+
+To install a new or updated Python adapter file:
+
+1. Select **Adapters → Manage Adapters...**.
+
+   .. figure:: ../_static/opencapture_adapters_manage.png
+      :alt: Adapters dialog showing installed GenICam and OpenSync adapters, installed path, and Python file browser.
+      :class: opencapture-hero
+      :width: 72%
+      :align: center
+
+      The **Adapters** management dialog.
+
+2. Under **New Adapter**, click **Browse...** and select the ``.py`` file.
+3. Save to validate the module contract, copy it into
+   ``~/.opencapture/adapters/``, and record its SHA-256 digest in
+   ``~/.opencapture/manifest.json``.
+4. Open the relevant profile in **Profiles** and select the new adapter.
+
+From the command line, run:
+
+.. code-block:: console
+
+   opencapture serve --install-adapter <adapter_id> path/to/adapter.py
+
+To write your own camera or synchronizer adapter, see
+:doc:`../modules/adapters`.

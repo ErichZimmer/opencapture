@@ -1,90 +1,92 @@
-Calibration Images
+Calibration images
 ==================
 
-Open **Acquisition -> Calibration Images** to focus lenses, check seeding or
-target alignment, and record synchronized multi-camera calibration-plate
-images with optional physical Z-position tags.
+Use **Acquisition → Calibration Images** to focus lenses, check target
+alignment, and record synchronized multi-camera calibration sets with optional
+physical Z-position tags.
 
 .. figure:: ../_static/opencapture_acquire_cal.png
-   :alt: Capture Calibration Images dialog showing the camera preview pane with Software Trigger, Capture groups list with Unsaved and Saved entries, Timed and On trigger settings, Z position and units, and Clear, Save, Start, and Stop controls.
+   :alt: Capture Calibration Images dialog showing the camera preview pane with Software Trigger, Unsaved and Saved capture groups, Timed and On trigger modes, Z position and units, and Clear, Save, Start, and Stop controls.
    :class: opencapture-hero
    :width: 75%
    :align: center
 
    The **Capture Calibration Images** dialog.
 
-Previewing with Software Trigger
---------------------------------
+Preview and focus with Software Trigger
+---------------------------------------
 
-* **Camera selector** -- Chooses which assigned camera slot (``cam0``--
-  ``cam7``) is previewed in the main viewport.
-* **Software Trigger** -- Grabs one fresh single frame directly from the
-  selected camera while the synchronizer remains idle.
-* **Camera settings source** -- Uses the exposure, bit depth, gain, binning,
-  and ROI currently saved in ``devices/camN.json``.
+Opening the calibration dialog, switching camera slots, or editing rates never
+triggers exposures automatically.
 
-Use **Software Trigger** during optical setup to adjust lens focus, aperture,
-camera tilt/Scheimpflug angle, and field of view without firing a laser or
-stepping OpenSync. Opening the calibration dialog, switching camera slots, or
-editing rates never triggers exposures automatically, and software-triggered
-preview frames do not increment group counters or create files on disk.
+1. Open **Acquisition → Calibration Images**.
+2. Select a camera slot (``cam0`` through ``cam7``) from the camera selector.
+3. Click **Software Trigger** to grab one frame using the exposure, bit depth,
+   gain, binning, and ROI saved in ``devices/camN.json``.
 
-Timed and externally triggered capture
+   **Verify:** The image updates in the preview pane without firing OpenSync or
+   creating files on disk.
+
+4. Repeat while adjusting focus, aperture, Scheimpflug tilt, and field of view.
+
+Record synchronized calibration groups
 --------------------------------------
 
-* **Z position (optional) and Units** -- Leave blank for single-plane planar
-  calibration, or enter the calibration target's physical traverse coordinate
-  (zero, negative, or fractional) in ``mm``, ``µm``, ``cm``, ``m``, or ``in``
-  for multi-plane stereo or 3D calibration.
-* **Timed (Rate (Hz))** -- Drives OpenSync internally at the chosen rate to
-  capture synchronized multi-camera calibration groups when **Start** is
-  clicked.
-* **On trigger** -- Arms all assigned cameras for external rising-edge
-  triggers via OpenSync (when supported by the synchronizer profile). On
-  qualified firmware builds, **Trigger** emits a synchronized ``*TRG`` command
-  for one-click multi-camera snapshots.
-* **Retain in RAM and Capture groups** -- Holds newly captured groups under
-  **Unsaved** so you can inspect each camera view, delete blurred or bumped
-  frames (**Remove...**), or discard the batch (**Clear...**) after clicking
-  **Stop** before publishing to disk. Previously saved groups remain visible
-  under **Saved**.
+1. If imaging a multi-plane target (stereo-PIV or 3D-PTV), enter the target
+   traverse coordinate in **Z position (optional)** (zero, negative, or
+   fractional) and pick **Units** (``mm``, ``µm``, ``cm``, ``m``, or ``in``).
+   Leave **Z position** blank for single-plane planar calibration.
+2. Choose a capture timing mode:
 
-Use **Timed** or **On trigger** capture whenever multiple cameras must image
-the same calibration plate simultaneously—for example, when translating a
-dual-plane target through a laser sheet for Stereo-PIV or 3D-PTV calibration.
-Update **Z position** before triggering each traverse step so every saved
-TIFF filename encodes its exact target plane automatically.
+   * **Timed** — Set **Rate (Hz)** to drive OpenSync internally across all
+     assigned cameras.
+   * **On trigger** — Arms all cameras for external rising-edge triggers on
+     OpenSync (when supported by the synchronizer profile). On qualified
+     firmware builds, click **Trigger** to send a synchronized ``*TRG`` pulse.
 
-Saving and history archiving
-----------------------------
+3. Click **Start** to record groups into RAM.
+4. Click **Stop** once you have captured the target plane.
+5. Inspect each newly recorded group under **Unsaved**.
 
-* **Save** -- Writes all retained **Unsaved** groups to a temporary staging
-  directory, reads back every TIFF to verify file integrity, and atomically
-  publishes the complete set into the project's ``calibration/`` folder.
-* **Filename format**:
+   * Click **Remove...** to drop blurred or bumped frames.
+   * Click **Clear...** to discard the entire unsaved batch.
 
-  * ``calibration/cam0_cal_00005.tiff`` (no Z position recorded)
-  * ``calibration/cam1_cal_00006_z-1.5mm.tiff`` (Z position of -1.5 mm)
+6. For additional Z planes, update **Z position** and repeat steps 3 through 5.
 
-* **Automatic archiving** -- Whenever a new calibration set replaces an
-  existing ``calibration/`` folder, OpenCapture moves the previous set intact
-  into ``calibration_history/calibration_0/``, ``calibration_1/``, and so on.
+Save and archive calibration sets
+---------------------------------
 
-All calibration images are saved as uncompressed 8-bit or 16-bit grayscale
-TIFFs matching each camera's configured pixel format. Because prior
-calibration sets are archived rather than overwritten, you can recalibrate
-between test runs (for example, after bumping a camera or changing lenses)
-without losing the calibration that matches earlier PIV runs in the same
-project.
+Click **Save** to publish all retained **Unsaved** groups to disk. OpenCapture
+stages the uncompressed 8-bit or 16-bit grayscale TIFFs in a temporary folder,
+reads every file back to verify integrity, and atomically publishes the set to
+``calibration/``:
 
-Physical wiring override
-------------------------
+* Without a Z tag: ``calibration/cam0_cal_00005.tiff``
+* With a Z tag (``-1.5 mm``): ``calibration/cam1_cal_00006_z-1.5mm.tiff``
 
-By default, calibration reads camera trigger lines and synchronizer output
-channels from the open project's device assignments (with external output
-gating disabled). If you need a dedicated bench wiring map or want to enable
-synchronized ``*TRG`` on a verified firmware build, pass
-``--calibration-hardware wiring.json`` to ``opencapture serve``:
+If an earlier ``calibration/`` folder already exists, OpenCapture moves it
+intact into ``calibration_history/calibration_0/``, ``calibration_1/``, and so
+on. Earlier calibration sets are never overwritten.
+
+.. note::
+
+   During multi-camera physical calibration, incomplete groups, skipped frames,
+   or overtriggers discard the affected group and re-arm the cameras so every
+   saved group contains synchronized frames from all assigned cameras.
+
+Override calibration wiring (optional)
+--------------------------------------
+
+By default, calibration reads trigger lines and output channels from
+``devices/camN.json`` and ``devices/opensync.json`` (with external output
+gating disabled). To apply a dedicated bench wiring map or enable synchronized
+``*TRG`` on a verified firmware build, start the server with:
+
+.. code-block:: console
+
+   opencapture serve --calibration-hardware wiring.json
+
+Example ``wiring.json``:
 
 .. code-block:: json
 
@@ -98,10 +100,3 @@ synchronized ``*TRG`` on a verified firmware build, pass
      },
      "softwareTriggerBuilds": []
    }
-
-For multi-camera physical calibration, each camera stream must identify the
-common hardware trigger edge (the GenICam adapter enables ``Counter1`` on the
-wired input line with counter-value chunks). Incomplete groups, skipped
-frames, or overtriggers automatically discard the affected group and re-arm
-the cameras so every saved calibration group contains synchronized frames from
-all assigned cameras.

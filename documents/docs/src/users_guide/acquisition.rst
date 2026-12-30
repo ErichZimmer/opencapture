@@ -1,239 +1,139 @@
-PIV Acquisition and Timing
-==========================
+PIV acquisition
+===============
 
-Open **Acquisition -> PIV Images** to configure pulse separation, laser
-illumination, repetition timing, and capture mode, then send timing to
-OpenSync or run a synchronized finite capture.
+Use this procedure to configure timing, check pulse placement, and record a
+synchronized PIV dataset from **Acquisition → PIV Images**.
+
+.. warning::
+
+   Before clicking **Send** or **Start Capture** on a live laser bench, confirm
+   that laser interlocks are closed, rated eye protection is worn, beam paths
+   are contained, and the physical emergency stop is within reach.
+
+Prerequisites
+-------------
+
+* Active project open with cameras assigned (``Profile matched``) and
+  synchronizer/laser wiring saved (see :doc:`profiles_and_adapters`).
+* Exposure, bit depth, gain, binning, and ROI configured in
+  ``devices/camN.json``.
+* Calibration images captured if required for your campaign (see
+  :doc:`calibration`).
 
 .. figure:: ../_static/opencapture_acquire_piv.png
-   :alt: PIV Images dialog showing interframe time, pulse energy, pair count, Free Run and Triggered timing cards, warm-up triggers, acquisition mode, and Save, Send, and Start Capture actions.
+   :alt: PIV Images dialog showing interframe time, pulse energy, pair count, Free Run and Triggered controls, warm-up triggers, acquisition mode, and Save, Send, and Start Capture buttons.
    :class: opencapture-hero
    :width: 75%
    :align: center
 
-   The **PIV Images** acquisition dialog.
+   The **PIV Images** dialog.
 
-Dialog controls
----------------
+Configure acquisition parameters
+--------------------------------
 
-Camera card
-^^^^^^^^^^^
+1. Open **Acquisition → PIV Images**.
+2. Select **Acquisition Mode**: ``Single exposure``, ``Double Exposure``, or
+   ``Autocorrelation``.
+3. If running **Double Exposure** or **Autocorrelation**, enter **Interframe
+   time (µs)**. Choose ``dt`` from expected flow velocity, magnification, and
+   interrogation-window size so particles displace roughly one-quarter of an
+   interrogation window between pulses.
+4. Set illumination intensity:
 
-* **Interframe time (us)** -- Sets the programmed time separation ``dt``
-  between the centers of the two illumination pulses in **Double Exposure**
-  and **Autocorrelation** modes (disabled in **Single exposure**).
-* **Pulse energy (%)** / **Diode pulse duration (us)** -- Switches
-  automatically based on the assigned laser profile. Flashlamp lasers show
-  **Pulse energy (%)** (0--100%, interpolating the lamp-to-Q-switch delay);
-  diode lasers show **Diode pulse duration (us)** (setting the optical pulse
-  width directly).
-* **Pair count** / **Samples** -- Total number of image pairs (Double
-  Exposure) or single frames (Single Exposure / Autocorrelation) to record
-  (1--1,000,000).
+   * For flashlamp lasers, enter **Pulse energy (%)** (0 to 100%).
+   * For diode/LED lasers, enter **Diode pulse duration (µs)**—short enough to
+     limit streak blur while keeping particle signal above sensor noise.
 
-Use the **Camera** card to set the flow-specific PIV timing parameters for a
-given test condition. Choose **Interframe time (us)** from the expected flow
-velocity, optical magnification, and interrogation-window size so particles
-displace roughly one-quarter of an interrogation window between pulses; choose
-**Diode pulse duration (us)** short enough to freeze particle streak blur
-while still delivering usable signal-to-noise ratio.
+5. Enter **Pair count** (or **Samples**), from ``1`` to ``1,000,000``.
+6. Select the timing source:
 
-Free Run vs. Triggered
-^^^^^^^^^^^^^^^^^^^^^^
+   * **Free Run** — Uses OpenSync's internal clock at **Rep. frequency (Hz)**
+     (default ``1`` Hz). OpenCapture automatically disables external triggering
+     on OpenSync (``:PULS0:TRIG:MOD DIS``) without changing your saved wiring.
+   * **Triggered** — Advances one sample or pair per external edge configured
+     in ``devices/opensync.json``. Check **Full ROI max trigger rate** (the
+     slower of your cameras' full-sensor limit and laser frequency limit), and
+     set **Trigger skips** (``0`` records every trigger; ``1`` records every
+     second trigger) and **Trigger delay (µs)** for phase-locked measurements.
 
-* **Free Run (Rep. frequency (Hz))** -- Drives the capture sequence from
-  OpenSync's internal master clock at the requested sample or pair rate
-  (default 1 Hz). OpenCapture automatically disables OpenSync's external
-  trigger input (``:PULS0:TRIG:MOD DIS``) in Free Run mode, so you do not need
-  to change your saved trigger polarity under **Devices -> Assign
-  Synchronizers...**.
-* **Triggered (Full ROI max trigger rate, Trigger skips, Trigger delay)** --
-  Advances each sample or pair on an external trigger edge configured on
-  OpenSync (``Rising`` or ``Falling``).
+   .. note::
 
-  * **Full ROI max trigger rate** -- Displays the lower of the slowest
-    assigned camera's full-sensor rate limit (for the active bit depth and
-    mode) and the assigned laser's maximum or fundamental frequency.
-  * **Trigger skips** -- Number of external trigger edges ignored between
-    recorded samples (0 records every trigger; 1 records every second trigger,
-    and so on).
-  * **Trigger delay (us)** -- Delay between the external trigger edge and
-    the start of the programmed pulse sequence (useful for phase-locked PIV).
+      At full sensor ROI in **Triggered** mode, OpenCapture floors OpenSync's
+      period to the full-ROI maximum rate so bounce or over-rate edges cannot
+      re-trigger a camera mid-readout. Cropping the ROI lifts this floor
+      automatically.
 
-Use **Free Run** for steady flows, statistical turbulence sampling, or initial
-bench verification where an internal clock is sufficient. Use **Triggered**
-mode for phase-locked measurements (for example, synchronizing to a rotating
-blade, piston crank angle, or pulsing jet trigger). At full sensor ROI in
-**Triggered** mode, OpenCapture floors OpenSync's clock period (``:PULS0:PER``)
-to the full-ROI maximum rate period so mechanical switch bounce or over-rate
-external edges cannot trigger a new burst while the camera is still reading
-out. If you crop a camera's ROI to run faster than its full-frame rating, that
-full-ROI floor is lifted automatically.
+7. If your flashlamp laser requires thermal stabilization before recording,
+   enter **Warm-up triggers**.
+8. Choose **Start**:
 
-Warm-up triggers, Acquisition Mode, and Run actions
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   * ``Software`` starts OpenSync automatically over USB serial after cameras
+     arm.
+   * ``Physical button`` arms all devices and waits until you press the Run
+     button on OpenSync.
 
-* **Warm-up triggers** -- Number of initial synchronizer cycles emitted before
-  camera acquisition begins (commonly used to stabilize flashlamp Nd:YAG
-  thermal lensing before recording).
-* **Acquisition Mode** -- Selects ``Single exposure``, ``Double Exposure``, or
-  ``Autocorrelation``.
-* **Start (Software / Physical button)** -- Selects whether OpenCapture starts
-  OpenSync over USB serial after arming the cameras (``Software``) or waits
-  indefinitely while armed until you press the physical Run button on OpenSync
-  (``Physical button``).
-* **Save** -- Writes the current acquisition settings to ``project.json``
-  offline without contacting hardware.
-* **Send** -- Validates all assigned cameras (including live exposure and
-  readout timing checks) and loads the computed timing sequence into OpenSync
-  while idle, displaying the exact SCPI command transcript and illumination
-  summary.
-* **Start Capture** -- Displays a pre-capture confirmation (mode, camera
-  count, total images, and estimated RAM usage) and launches the finite
-  recorded run when **Save TIFFs** is checked. While running, the button
-  switches to **Stop Capture**.
+9. Click **Save** to write these settings to ``project.json`` offline.
 
-Always use **Send** after changing wiring, profiles, or timing parameters so
-you can inspect the SCPI transcript and confirm that every camera accepts its
-exposure and timing constraints before running a full recording. **Start
-Capture** then executes the exact same validated plan with cameras armed and
-frames captured to RAM.
+Verify timing before energizing the laser
+-----------------------------------------
 
-Acquisition modes and pulse timing
-----------------------------------
+1. Open **Utilities → Visualize Timing**.
+2. Inspect the pulse traces relative to ``T0`` and place **Cursor A (µs)** and
+   **Cursor B (µs)** to verify:
 
-.. list-table::
-   :widths: 26 38 18 18
-   :header-rows: 1
+   * Flashlamp lead time matches your laser profile (if using a flashlamp).
+   * Illumination pulses land cleanly inside Frame A and Frame B after each
+     camera's bit-depth trigger delay.
+   * No output channel overlaps or violates minimum pulse width or recovery
+     time.
 
-   * - Mode
-     - Frame roles per sample
-     - Frames / camera (N samples)
-     - Light pulses / sample
-   * - ``single_exposure``
-     - One exposure
-     - N
-     - 1
-   * - ``double_exposure_ab``
-     - Exposure A, then Exposure B
-     - 2N
-     - 2
-   * - ``autocorrelation``
-     - One exposure containing both pulses
-     - N
-     - 2
+3. Close **Visualize Timing**.
+4. In **PIV Images**, click **Send** while keeping laser shutters closed or at
+   safe diagnostic power.
 
-Single exposure and Autocorrelation
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   **Verify:** Every assigned camera passes live exposure and readout checks,
+   and OpenSync accepts the SCPI command transcript with ``0,"No error"`` and
+   returns to ``IDLE``.
 
-In **Single exposure** mode, each trigger opens one camera exposure and fires
-one illumination pulse inside the common exposure window of all assigned
-cameras (after accounting for each camera's bit-depth ``triggerDelayUs``).
-**Autocorrelation** mode opens a single exposure per sample and fires two
-illumination pulses separated by ``interframe_us`` inside that same exposure
-window, recording both particle positions onto one frame.
+Record the run
+--------------
 
-Double Exposure (A/B) end-anchored pulse placement
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+1. Check **Save TIFFs** in **PIV Images**.
+2. Click **Start Capture**.
+3. Confirm mode, camera count, total frames, and estimated RAM usage in the
+   pre-capture prompt.
 
-In **Double Exposure** mode, OpenCapture places the two illumination pulses
-using an **end-anchored** (frame-straddling) timing geometry so short
-interframe times are achieved cleanly with minimal ambient background in
-Frame A:
+   On Windows and Linux, runs exceeding 80% of free host RAM are rejected
+   before arming. On macOS, check available memory manually before starting
+   large captures.
 
-1. **Frame A (Exposure 1)** opens after the camera's bit-depth
-   ``triggerDelayUs`` and closes at ``t1_end = triggerDelayUs + exposure_1``.
-2. **Pulse 1** is anchored flush against the end of Frame A, occupying
-   ``[t1_end - w, t1_end]`` with pulse center at ``t1 = t1_end - w / 2``
-   (where ``w`` is the diode pulse width, or ``0`` for Q-switched flashlamp
-   pulses).
-3. **Pulse 2** is placed at ``t2 = t1 + interframe_us``, occupying
-   ``[t1_end - w + interframe_us, t1_end + interframe_us]`` inside Frame B.
+4. Wait for the progress bar to reach the planned sample count, or click
+   **Stop Capture** to abort early and drain remaining buffers.
 
-Because the effective PIV time separation ``dt`` for finite-duration diode
-pulses is measured center-to-center between the two pulses, anchoring Pulse 1
-to the trailing edge of Frame A establishes a repeatable reference point and
-ensures Pulse 2 enters Frame B cleanly after the sensor's ``minInterframeUs``
-dead time. OpenCapture checks automatically that:
+   **Verify:** The run transitions to ``Finalized``, the project tree refreshes,
+   and a new ``run_yymmdd_hhmmss/`` folder appears under ``images/``.
 
-* ``w <= exposure_1`` (Pulse 1 fits inside Frame A),
-* ``interframe_us >= minInterframeUs + w`` (Pulse 2 starts after Frame B
-  opens), and
-* in single-shutter double-pulse mode (cameras without PIV shutter),
-  ``interframe_us <= minInterframeUs + exposure_1`` (Pulse 2 finishes before
-  Frame B closes).
+   .. note::
 
-See :doc:`profiles_and_adapters` for how **PIV shutter** (single-trigger
-GenICam sequencer) and **Single-shutter double pulse** (two external triggers)
-execute Frame A and Frame B on camera hardware.
+      If cleanup stalls (for example, after a USB cable disconnect), the capture
+      host stays locked until the device reconnects and you click **Retry
+      cleanup**.
 
-Run lifecycle, RAM buffering, and automatic saving
---------------------------------------------------
+Inspect saved output
+--------------------
 
-Every acquisition run follows a deterministic five-state machine:
+Each completed run creates ``images/run_yymmdd_hhmmss/`` containing:
 
-.. code-block:: text
-
-   Preparing -> Armed -> Acquiring -> Draining -> Finalized
-
-1. **Preparing** -- Acquires the host capture lock, allocates a timestamped
-   ``run_yymmdd_hhmmss/`` directory, writes ``experiment.yaml`` and initial
-   ``run.yaml``, programs OpenSync while quiescent, opens and configures every
-   camera, checks available host RAM against an 80% memory budget (Windows and
-   Linux), and verifies camera readiness.
-2. **Armed** -- Arms OpenSync (``:PULS0:STAT 1``). In ``software`` start
-   mode, issues ``:DEV:START`` immediately; in ``physical`` start mode, waits
-   until the physical Run button is pressed.
-3. **Acquiring** -- Polls OpenSync status and streams every incoming frame
-   directly into system RAM so disk write latency never causes dropped frames
-   or camera buffer overflows.
-4. **Draining** -- Once OpenSync returns to ``IDLE`` (or an operator stop /
-   fault aborts the sequence), drains all remaining camera buffers, closes
-   cameras (restoring factory ``Default`` user set on GenICam cameras), and
-   disarms OpenSync.
-5. **Finalized** -- Automatically flushes all eligible RAM-buffered frames to
-   lossless uncompressed TIFF files on disk, indexes every committed image in
-   ``frames.csv``, writes the final atomic ``run.yaml``, releases the capture
-   host lock, and refreshes the workspace project tree.
-
-Fault handling and recovery
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Two project preferences in the **Preferences** menu control how OpenCapture
-behaves when an overtrigger, dropped frame, or operator stop occurs:
-
-* **Continue after frame count faults** (``on_overtrigger: continue`` vs.
-  default ``stop``) -- Continues collecting remaining triggers after an
-  overtrigger or counter gap instead of stopping OpenSync immediately. The
-  run is still recorded as ``failure``.
-* **Keep images from incomplete captures** (``keep_incomplete_capture: true``)
-  -- Flushes captured frames from an aborted or faulted run to disk instead of
-  discarding them from RAM. When frame-to-trigger alignment cannot be proven,
-  images are saved with ``unpaired_XXXXXX.tif`` filenames so they cannot be
-  mistaken for verified A/B pairs.
-
-If device cleanup or report writing stalls (for example after a USB cable
-disconnect), the host remains locked until the fault clears and you click
-**Retry cleanup** (or the CLI retries automatically).
-
-Saved dataset structure
------------------------
-
-Each recorded capture creates a timestamped ``run_yymmdd_hhmmss/`` directory
-under the project's ``images/`` folder (appending ``_1``, ``_2``, ... only on
-same-second collisions) containing:
-
-* ``experiment.yaml`` -- Frozen, resolved experiment plan and equipment
-  profiles (can be replayed directly via ``opencapture run``).
-* ``run.yaml`` -- Final run report with UTC timestamps, expected/received/saved
-  counts, OpenSync SCPI command transcript, camera diagnostics, faults, and
+* ``experiment.yaml`` — Frozen plan and resolved hardware profiles (replayable
+  with ``opencapture run``).
+* ``run.yaml`` — Final timestamps, counts, SCPI transcript, diagnostics, and
   outcome.
-* ``frames.csv`` -- UTF-8 frame index listing relative TIFF paths, camera
-  slots, acquisition order, sample index, exposure role, device frame ID and
-  timestamp ticks, and programmed interframe time.
-* ``images/`` -- Uncompressed 8-bit or 16-bit grayscale TIFFs stored in either
-  ``Per camera`` (``images/cam0/img_000001_a.tif``) or ``Single folder``
-  (``images/cam0_img_000001_a.tif``) layout.
+* ``frames.csv`` — Frame index mapping every TIFF to slot, sample, exposure
+  role, device frame ID, timestamp ticks, and ``interframe_us``.
+* ``images/`` — Uncompressed 8-bit or 16-bit grayscale TIFFs in the project's
+  ``Single folder`` or ``Per camera`` layout.
 
-For complete schema details, see :doc:`../api_reference/experiment_yaml` and
-:doc:`../api_reference/dataset_format`.
+For complete schema and filename specifications, see
+:doc:`../api_reference/experiment_yaml` and
+:doc:`../api_reference/dataset_format`. For pulse-placement equations and the
+five-state run lifecycle, see :doc:`concepts`.

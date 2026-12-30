@@ -1,4 +1,4 @@
-Web Application Factory
+Web application factory
 =======================
 
 Create the local Flask workspace application used by ``opencapture serve``.
