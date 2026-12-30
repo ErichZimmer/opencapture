@@ -12,8 +12,8 @@ laboratory bench, and diagnosing common faults.
    wavelength, and verify beam containment and interlocks before energizing a
    laser or sending live triggers from OpenCapture.
 
-How to read this guide
-----------------------
+Table of Contents
+-----------------
 
 .. list-table::
    :widths: 26 74
@@ -62,21 +62,15 @@ OpenCapture includes starter profiles and adapters for these devices:
    * - Category
      - Included profiles and drivers
    * - Cameras
-     - Basler ``acA2500-60um`` (PIV sequencer), ``a2A1920-160umPRO`` (PIV
-       sequencer), and ``a2A1920-160umBAS`` (single-shutter double pulse) via
-       GenICam (Harvester 1.4.3 and 64-bit vendor GenTL producers).
+     - Basler ``acA2500-60um``, Basler ``a2A1920-160umBAS``, Basler
+       ``a2A1920-160umPRO``
    * - Synchronizer
-     - OpenSync (8 independent outputs, external trigger and gate inputs, SCPI
-       over USB serial).
+     - OpenSync
    * - Lasers
-     - EverGreen 200 (dual-cavity flashlamp Nd:YAG) and OpenLDS (pulsed diode);
-       driven through synchronizer outputs.
-
-If you need to write a custom Python hardware adapter, see
-:doc:`../modules/adapters`. For Experiment YAML v2 keys, CLI flags, and TIFF
-output schemas, see the :doc:`../api_reference/index`.
+     - Quantel Evergreen (flashlamp), OpenLDS (diode)
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
 
    installation
