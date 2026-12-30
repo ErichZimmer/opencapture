@@ -69,7 +69,9 @@ definitions shared across all projects.
    The **Camera Profiles** editor.
 
 * **Profile name and Adapters** -- Identifies the camera model in dropdowns
-  and binds it to a camera adapter module (typically ``GenICam``).
+  and binds it to a camera adapter module (for example, ``Basler`` for
+  Basler PIV-sequencer cameras or ``Generic GenICam`` for single-shutter
+  GenICam cameras).
 * **Resolution (Resolution X / Y)** -- Full native sensor dimensions in
   pixels. Checked against the physical sensor when assigning a camera to catch
   mismatched profiles early.
@@ -125,20 +127,21 @@ OpenCapture supports two hardware strategies for Double Exposure (A/B) PIV,
 controlled by the profile's **PIV shutter** toggle:
 
 * **PIV shutter enabled** (for example, Basler ``acA2500-60um`` or
-  ``a2A1920-160umPRO``) -- OpenSync emits **one** trigger pulse per image
-  pair. The GenICam adapter configures ``FrameBurstStart`` with
-  ``AcquisitionBurstFrameCount = 2`` and programs a two-step SFNC sequencer:
-  Set 0 captures Frame A with your configured short ``Exposure 1`` (for
-  example, 200 us), and Set 1 automatically captures Frame B with an exposure
-  equal to the camera's live readout period
-  (``1,000,000 / AcquisitionResultingFrameRate`` us). Because Frame B's
+  ``a2A1920-160umPRO`` using the ``Basler`` adapter) -- OpenSync emits
+  **one** trigger pulse per image pair. The ``Basler`` adapter subclasses
+  :class:`~opencapture.adapters.genicam.GenICamAdapter`, configures
+  ``FrameBurstStart`` with ``AcquisitionBurstFrameCount = 2``, and programs
+  Basler's two-step SFNC sequencer: Set 0 captures Frame A with your
+  configured short ``Exposure 1`` (for example, 200 us), and Set 1
+  automatically captures Frame B with an exposure equal to the camera's live
+  readout period (``1,000,000 / ResultingFrameRate`` us). Because Frame B's
   exposure is queried live after applying ROI, bit depth, and binning, it
   automatically tightens whenever you crop the ROI.
-* **PIV shutter disabled** (for example, Basler ``a2A1920-160umBAS`` or
-  high-speed cameras without an internal sequencer) -- OpenSync emits **two**
-  ``FrameStart`` triggers per pair separated by ``exposure_1 +
-  minInterframeUs``. At runtime, the adapter verifies that the configured
-  exposure is long enough to cover sensor readout
+* **PIV shutter disabled** (for example, Basler ``a2A1920-160umBAS`` using
+  ``Generic GenICam``, or high-speed cameras without an internal sequencer) --
+  OpenSync emits **two** ``FrameStart`` triggers per pair separated by
+  ``exposure_1 + minInterframeUs``. At runtime, the adapter verifies that the
+  configured exposure is long enough to cover sensor readout
   (``exposure >= 1,000,000 / ResultingFrameRate - minInterframeUs``) so
   Frame A finishes reading out before Frame B closes. This mirrors the
   standard double-trigger strategy used for non-sequenced cameras in PIVlab.
@@ -148,15 +151,16 @@ Starter camera profiles
 
 OpenCapture ships with three starter camera profiles:
 
-* ``acA2500-60um`` -- Basler ace U (2592x2048, ``Line4``, PIV shutter
-  enabled, 3.4 us trigger delay, 91 us min interframe, 40/20 Hz Mono8,
-  20/10 Hz Mono10).
-* ``a2A1920-160umPRO`` -- Basler ace 2 Pro (1920x1200, ``Line2``, PIV shutter
-  enabled, 18/20 us trigger delay, 65/130 us min interframe, 160/80 Hz Mono8,
-  80/40 Hz Mono12).
-* ``a2A1920-160umBAS`` -- Basler ace 2 Basic (1920x1200, ``Line2``, single-
-  shutter double pulse without sequencer, 18/20 us trigger delay, 65/130 us
-  min interframe, 160 Hz Mono8, 80 Hz Mono12).
+* ``acA2500-60um`` -- Basler ace U (``Basler`` adapter, 2592x2048, ``Line4``,
+  PIV shutter enabled, 3.4 us trigger delay, 91 us min interframe, 40/20 Hz
+  Mono8, 20/10 Hz Mono10).
+* ``a2A1920-160umPRO`` -- Basler ace 2 Pro (``Basler`` adapter, 1920x1200,
+  ``Line2``, PIV shutter enabled, 18/20 us trigger delay, 65/130 us min
+  interframe, 160/80 Hz Mono8, 80/40 Hz Mono12).
+* ``a2A1920-160umBAS`` -- Basler ace 2 Basic (``Generic GenICam`` adapter,
+  1920x1200, ``Line1``, single-shutter double pulse without sequencer,
+  18/20 us trigger delay, 65/130 us min interframe, 160 Hz Mono8, 80 Hz
+  Mono12).
 
 Synchronizer Profiles
 ---------------------
@@ -261,7 +265,7 @@ hardware driver modules.
    The **Adapters** management dialog.
 
 * **Adapter list** -- Shows all installed camera and synchronizer drivers
-  (shipped defaults: ``GenICam`` and ``OpenSync``).
+  (shipped defaults: ``Basler``, ``Generic GenICam``, and ``OpenSync``).
 * **Installed path** -- Location of the verified Python module under
   ``~/.opencapture/adapters/``.
 * **New Adapter / Browse...** -- Installs a new or updated ``.py`` adapter
@@ -276,14 +280,20 @@ Every hardware adapter is an isolated Python module that encapsulates all
 vendor SDK imports and low-level communication so OpenCapture's core
 acquisition engine remains vendor-neutral:
 
-* **GenICam camera adapter** (``genicam.py``) -- Uses Harvester 1.4.3 and
-  64-bit vendor GenTL ``.cti`` producers to discover USB3 Vision and GigE
-  Vision cameras, inspect GPIO pin directions (``input``, ``output``, or
-  ``both``) before configuring ``LineMode``, manage SFNC sequencer
-  configuration lock/unlock sequences for PIV shutter mode, read live sensor
-  frame rates after ROI and bit-depth updates, enable hardware chunk counters
-  and overtrigger events where supported, and stream frames cleanly into
-  OpenCapture's RAM buffer.
+* **Generic GenICam camera adapter** (``generic_genicam.py``) -- Exports
+  :class:`~opencapture.adapters.genicam.GenICamAdapter`, which uses Harvester
+  1.4.3 and 64-bit vendor GenTL ``.cti`` producers to discover USB3 Vision
+  and GigE Vision cameras, inspect GPIO pin directions (``input``,
+  ``output``, or ``both``) before configuring ``LineMode``, read live sensor
+  frame rates across vendor SFNC node names (``ResultingFrameRate``,
+  ``ResultingFrameRateAbs``, ``AcquisitionResultingFrameRate``, or
+  ``AcquisitionFrameRate.max``), enable hardware chunk counters and
+  overtrigger events where supported, and run single-shutter or
+  single-shutter double-pulse acquisition.
+* **Basler camera adapter** (``basler.py``) -- Subclasses
+  :class:`~opencapture.adapters.genicam.GenICamAdapter` to add Basler's
+  verified Path-0/Path-1 SFNC PIV burst sequencer on top of the shared
+  GenICam transport.
 * **OpenSync synchronizer adapter** (``opensync.py``) -- Discovers OpenSync
   units over USB CDC serial (filtering by USB VID/PID and confirming ``*IDN?``
   identity), translates OpenCapture's resolved clock and pulse dictionaries
@@ -301,12 +311,15 @@ Berkeley Nucleonics DDG), implement a standalone Python module subclassing the
 abstract base classes in the API reference:
 
 * **Custom camera adapter** -- Subclass
-  :class:`~opencapture.adapters.camera.CameraAdapter` and export the concrete
-  class as ``camera_adapter`` (along with a matching
-  :class:`~opencapture.adapters.camera.CameraStream` implementation). Implement
-  ``scan()``, ``connect()`` / ``close()``, the paired ``_check_*`` and
-  ``_set_*`` configuration hooks (bit depth, resolution, ROI, gain, exposure,
-  and optional binning), ``check_capture_timing()``, and ``create_stream()``.
+  :class:`~opencapture.adapters.genicam.GenICamAdapter` (for GenICam/GenTL
+  cameras needing a vendor-specific PIV sequencer) or
+  :class:`~opencapture.adapters.camera.CameraAdapter` (for proprietary SDKs)
+  and export the concrete class as ``camera_adapter`` (along with a matching
+  :class:`~opencapture.adapters.camera.CameraStream` implementation when
+  subclassing ``CameraAdapter`` directly). Implement ``scan()``,
+  ``connect()`` / ``close()``, the paired ``_check_*`` and ``_set_*``
+  configuration hooks (bit depth, resolution, ROI, gain, exposure, and
+  optional binning), ``check_capture_timing()``, and ``create_stream()``.
 * **Custom synchronizer adapter** -- Subclass
   :class:`~opencapture.adapters.synchronizer.SynchronizerAdapter` and export
   the concrete class as ``synchronizer_adapter``. Implement ``scan()``,

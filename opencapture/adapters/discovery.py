@@ -91,20 +91,10 @@ def scan_registered_devices(state_root: Path, lock_path: Path) -> dict:
     return DeviceInventory(lock_path, adapters).refresh()
 
 
-def _deduplicate_devices(result, key, kind):
+def _deduplicate_devices(result, key):
     by_id = {}
-    ambiguous = set()
     for device in result[key]:
-        identifier = device['id']
-        if identifier in by_id:
-            ambiguous.add(identifier)
-        by_id[identifier] = device
-
-    for identifier in sorted(ambiguous):
-        del by_id[identifier]
-        result['issues'].append(
-            f'Multiple {kind} reported device ID {identifier!r}.'
-        )
+        by_id.setdefault(device['id'], device)
 
     result[key] = list(by_id.values())
 
@@ -233,6 +223,7 @@ class DeviceInventory:
 
     def _scan(self, result):
         registry = self.adapters
+        seen_scans = set()
         for entry in registry.catalog()['adapters']:
             identifier = entry['id']
             name = entry['name']
@@ -241,39 +232,41 @@ class DeviceInventory:
 
                 adapter = synchronizer_class(module)
                 if adapter is not None:
-                    self._collect(
-                        result,
-                        'devices',
-                        name,
+                    scan_func = getattr(
                         adapter.scan,
-                        identifier,
+                        '__func__',
+                        adapter.scan,
                     )
+                    scan_key = ('devices', scan_func)
+                    if scan_key not in seen_scans:
+                        seen_scans.add(scan_key)
+                        self._collect(result, 'devices', name, adapter.scan)
 
                 camera = camera_class(module)
                 if camera is not None:
                     scan = camera.scan
+                    scan_func = getattr(scan, '__func__', scan)
                     producers = getattr(camera, 'producer_paths', None)
                     if producers is not None:
-                        paths = list(producers(registry.state))
+                        paths = tuple(producers(registry.state))
                         result['producers'].extend(str(path) for path in paths)
+                        scan_key = ('cameraDevices', scan_func, paths)
                         scan = partial(scan, paths)
+                    else:
+                        scan_key = ('cameraDevices', scan_func, ())
 
-                    self._collect(
-                        result,
-                        'cameraDevices',
-                        name,
-                        scan,
-                        identifier,
-                    )
+                    if scan_key not in seen_scans:
+                        seen_scans.add(scan_key)
+                        self._collect(result, 'cameraDevices', name, scan)
             except Exception as error:
                 result['issues'].append(f'{name}: {error}')
 
         result['producers'] = list(dict.fromkeys(result['producers']))
-        _deduplicate_devices(result, 'devices', 'synchronizers')
-        _deduplicate_devices(result, 'cameraDevices', 'cameras')
+        _deduplicate_devices(result, 'devices')
+        _deduplicate_devices(result, 'cameraDevices')
 
     @staticmethod
-    def _collect(result, key, name, scan, adapter_id):
+    def _collect(result, key, name, scan):
         try:
             records, issues = scan()
             for record in records:
@@ -294,7 +287,7 @@ class DeviceInventory:
                         )
                         continue
 
-                result[key].append({**record, 'adapter': adapter_id})
+                result[key].append(dict(record))
 
             result['issues'].extend(f'{name}: {issue}' for issue in issues)
         except Exception as error:

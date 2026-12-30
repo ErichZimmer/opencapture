@@ -36,7 +36,7 @@ from one Basler camera driven by OpenSync:
        profile:
          id: camera-a2a1920-160umbas
          name: a2A1920-160umBAS
-         adapter: genicam
+         adapter: generic_genicam
          resolutionX: 1920
          resolutionY: 1200
          bitDepths: [Mono8, Mono12]

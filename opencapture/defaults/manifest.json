@@ -17,15 +17,17 @@
     }
   },
   "adapters": {
-    "genicam": "adapters/genicam.py",
+    "basler": "adapters/basler.py",
+    "generic_genicam": "adapters/generic_genicam.py",
     "opensync": "adapters/opensync.py"
   },
   "files": {
-    "adapters/genicam.py": "1c13a25ac5cf8fc0aff3ec7a0389e34fc63f2f4686e5a6760a1c70b446ec7d60",
+    "adapters/basler.py": "1a954e7b8ea72b6f3da5f6c2a6e12392185961f19e756782d7476e58a93c5730",
+    "adapters/generic_genicam.py": "c3f6f925e2456d241b4569b0922ddfde851c7715a6271252f59d2e570ee9b2b2",
     "adapters/opensync.py": "c85104e290855290f92044cc70268e5cc2be143c0bac60143c5530103b7758c0",
-    "profiles/camera-a2a1920-160umbas.json": "1cd5fcccdaaadde506965c6b6b73186190a85d72b90127a54915698678fdf8c3",
-    "profiles/camera-a2a1920-160umpro.json": "c2a48712a309a7ac09d35ff8e10b4681849e1c6df88e19124bbca754e6a6f529",
-    "profiles/camera-aca2500-60um.json": "6ec7ada6fe0a546ee4abdf5f120e388cda1c3fef7c927e59dbab5a53a4a0dd52",
+    "profiles/camera-a2a1920-160umbas.json": "08515dfad621fc578d2eca100e0d30b99ebdb2897cf33efe34cf89700fa82bda",
+    "profiles/camera-a2a1920-160umpro.json": "b63e13e171997f05f974ef709f2b70cf6520ccd2974b470c727fac81b5aaabce",
+    "profiles/camera-aca2500-60um.json": "62e7946c7aef0f27e05d264d85354da966fec6db96b7f8ab8945394eb057afc9",
     "profiles/laser-evergreen.json": "4d89b40d51e0a0957b8dc0a79535ddae85bcb376cd42ff46c000be9507d3f668",
     "profiles/laser-openlds.json": "bc628e646b7c3df1bd01922c04c281368cb15198700f0b75c9dbc67372be87e9",
     "profiles/sync-standard.json": "6e10b628f849d8955ec3a3d5fb5c93c2d6bdc5fcc21d84e4908d7a0371ac0b7b"

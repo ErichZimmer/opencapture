@@ -77,9 +77,10 @@ physical hardware or simulated fixtures.
 
 Runs discovery across all registered camera and synchronizer adapters under
 the host acquisition lock and prints a JSON inventory (``devices``,
-``cameraDevices``, ``producers``, and ``issues``). For the default GenICam
-adapter, producers are discovered from ``GENICAM_GENTL64_PATH`` and any
-managed bundles registered via ``install-cti``.
+``cameraDevices``, ``producers``, and ``issues``). For the GenICam adapters
+(``Generic GenICam`` and ``Basler``), producers are discovered from
+``GENICAM_GENTL64_PATH`` and any managed bundles registered via
+``install-cti``.
 
 .. code-block:: console
 
@@ -122,8 +123,9 @@ Exit codes and environment variables
      - Custom path for the shared host acquisition lock file (defaults to
        ``opencapture-acquisition.lock`` in the OS temp directory).
    * - ``GENICAM_GENTL64_PATH``
-     - Standard 64-bit GenTL producer search path scanned by the default
-       ``genicam`` adapter in addition to managed ``install-cti`` bundles.
+     - Standard 64-bit GenTL producer search path scanned by the
+       ``generic_genicam`` and ``basler`` adapters in addition to managed
+       ``install-cti`` bundles.
 
 Python entry point
 ------------------

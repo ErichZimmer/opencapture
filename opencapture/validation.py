@@ -522,10 +522,6 @@ def validate_synchronizer(value: dict, ids: dict) -> None:
 
 
 def saved_synchronizer_selector(device: dict, adapter: str) -> str:
-    if device.get('adapter') != adapter:
-        msg = 'The selected profile uses a different device adapter.'
-        raise ProjectError(msg)
-
     identifier = device['id']
     if adapter == 'opensync':
         serial = device.get('serial')

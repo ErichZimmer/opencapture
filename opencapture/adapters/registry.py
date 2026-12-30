@@ -35,11 +35,13 @@ __all__ = [
 ]
 
 ADAPTER_EXPORTS = {
-    'genicam': ('camera_adapter',),
+    'basler': ('camera_adapter',),
+    'generic_genicam': ('camera_adapter',),
     'opensync': ('synchronizer_adapter',),
 }
 SHIPPED_NAMES = {
-    'genicam': 'GenICam',
+    'basler': 'Basler',
+    'generic_genicam': 'Generic GenICam',
     'opensync': 'OpenSync',
 }
 MODULE_LOCK = RLock()
@@ -127,7 +129,8 @@ def selected_camera(identifier: str, registry=None):
     Parameters
     ----------
     identifier : str
-        Adapter identifier from a camera profile (for example ``'genicam'``).
+        Adapter identifier from a camera profile (for example ``'basler'``
+        or ``'generic_genicam'``).
     registry : AdapterRegistry or None, optional
         Registry to query. Defaults to ``AdapterRegistry.available`` for
         the default ``~/.opencapture`` state directory.

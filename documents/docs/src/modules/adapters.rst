@@ -11,9 +11,10 @@ SHA-256 manifest before execution. Hardware-specific SDK imports and protocol
 logic stay encapsulated inside each adapter file:
 
 * **Camera adapters** subclass :class:`~opencapture.adapters.camera.CameraAdapter`
-  and export the concrete class as ``camera_adapter``. Subclasses implement
-  zero-argument ``scan()``, ``create_stream()``, output check/set hooks
-  (``_check_bit_depth`` / ``_set_bit_depth``, ``_check_resolution``,
+  (or :class:`~opencapture.adapters.genicam.GenICamAdapter` for GenICam/GenTL
+  cameras) and export the concrete class as ``camera_adapter``. Subclasses
+  implement zero-argument ``scan()``, ``create_stream()``, output check/set
+  hooks (``_check_bit_depth`` / ``_set_bit_depth``, ``_check_resolution``,
   ``_check_roi`` / ``_set_roi``), and session methods. Adapters that also
   consult managed app state (such as GenTL CTI bundles) may optionally define
   ``from_state(state)`` and ``producer_paths(state)`` classmethods.
@@ -39,6 +40,12 @@ Camera adapter interface
 
 .. autoclass:: StreamEvent
    :members:
+
+.. currentmodule:: opencapture.adapters.genicam
+
+.. autoclass:: GenICamAdapter
+
+.. autoclass:: GenTLStream
 
 Synchronizer adapter interface
 ------------------------------
