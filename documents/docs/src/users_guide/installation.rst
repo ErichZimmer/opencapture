@@ -1,39 +1,41 @@
-Installation
-============
+Install OpenCapture
+===================
 
-OpenCapture requires Python 3.11 or newer and uses ``meson-python`` for
-packaging. Prebuilt ``genicam`` binary wheels currently cover Python
-3.11--3.14 on Windows, Linux, and macOS.
+OpenCapture runs on Python 3.11 or newer on Windows, Linux, and macOS. Prebuilt
+``genicam`` wheels cover Python 3.11 through 3.14.
 
-Installing from source or a wheel
----------------------------------
+Install from PyPI
+-----------------
 
-OpenCapture is not yet published on PyPI. Install directly from a local
-checkout or build a wheel first:
+Create and activate a virtual environment, then install ``opencapture``:
 
 .. code-block:: console
 
-   pip install .
+   python -m pip install opencapture
 
-Or build and install a release wheel:
+Verify that the console script is on your ``PATH``:
 
 .. code-block:: console
 
-   python -m build
-   python -m pip install dist/opencapture-*.whl
+   opencapture --help
 
-For reproducible wheel timestamps during packaging, set
-``SOURCE_DATE_EPOCH`` to a fixed Unix timestamp before running
-``python -m build``.
+The output lists the ``serve``, ``validate``, ``run``, ``devices``, and
+``install-cti`` subcommands.
 
-Optional SHA-256 locked dependency install (``uv``)
----------------------------------------------------
+Core packages installed automatically:
 
-For high-assurance or audited capture hosts, the repository ships an optional
-``uv.lock`` file alongside a hash-pinned ``requirements.lock`` exported from
-it (``uv export --locked --no-emit-project --no-dev -o requirements.lock``).
-This enables a two-step install that verifies every third-party wheel's
-SHA-256 digest without running third-party build scripts:
+* ``Flask`` (local browser workspace server)
+* ``filelock`` (host, project, and registry lock files)
+* ``imageio``, ``numpy``, and ``Pillow`` (lossless grayscale TIFF I/O)
+* ``pyserial`` (OpenSync USB serial communication)
+* ``ruamel.yaml`` (Experiment YAML v2 parser and writer)
+* ``harvesters==1.4.3`` and ``genicam`` (GenICam/GenTL camera transport)
+
+Install with locked hashes (optional)
+-------------------------------------
+
+For audited laboratory hosts, install pinned third-party dependencies with
+``uv`` before installing the OpenCapture wheel without build scripts:
 
 .. code-block:: console
 
@@ -41,8 +43,8 @@ SHA-256 digest without running third-party build scripts:
    uv pip install --no-deps --no-build dist/opencapture-*.whl
    uv pip check
 
-When installing from a git checkout into a dedicated virtual environment,
-you can lock dependencies directly from ``uv.lock``:
+If you work from a source checkout inside a dedicated virtual environment, sync
+from ``uv.lock`` instead:
 
 .. code-block:: console
 
@@ -52,72 +54,70 @@ you can lock dependencies directly from ``uv.lock``:
 
 .. note::
 
-   Use ``uv pip install`` (not ``uv pip sync``) when targeting a shared
-   environment such as a Conda environment so unrelated packages are not
-   removed.
+   In shared environments such as Conda, run ``uv pip install`` rather than
+   ``uv pip sync`` so unrelated packages stay installed.
 
-Runtime dependencies
---------------------
+If you build a wheel from source and need reproducible timestamps, set
+``SOURCE_DATE_EPOCH`` to a fixed Unix timestamp before running
+``python -m build``.
 
-The package installs the core capture-host dependencies automatically:
+Install vendor GenTL drivers
+----------------------------
 
-* ``Flask`` (local browser workspace server)
-* ``filelock`` (host acquisition, project, and registry locks)
-* ``imageio``, ``numpy``, and ``Pillow`` (lossless grayscale TIFF I/O)
-* ``pyserial`` (OpenSync USB serial communication)
-* ``ruamel.yaml`` (pure-Python Experiment YAML v2 parsing and export)
-* ``harvesters==1.4.3`` and ``genicam`` (GenICam/GenTL camera acquisition)
+The OpenCapture wheel does not bundle vendor camera drivers. Before capturing
+from physical cameras, install a 64-bit GenICam/GenTL SDK from your camera
+manufacturer (for example, Basler pylon for USB3 Vision or GigE Vision).
 
-GenTL producers and vendor camera drivers
------------------------------------------
+At runtime, the GenICam and Basler adapters search two locations for ``.cti``
+producer files:
 
-OpenCapture does not bundle vendor GenTL binaries in its wheel. For physical
-camera acquisition, install a 64-bit vendor GenICam/GenTL SDK and transport
-drivers (for example, Basler pylon for USB3 Vision or GigE Vision cameras).
+1. Directories or ``.cti`` files listed in ``GENICAM_GENTL64_PATH``. Most
+   vendor installers set this variable automatically.
+2. Managed bundles stored under ``~/.opencapture/adapters/cti/<vendor>/``.
 
-At runtime, the default GenICam adapter discovers ``.cti`` producer binaries
-from two sources:
-
-1. Directories or ``.cti`` paths listed in the standard
-   ``GENICAM_GENTL64_PATH`` environment variable (configured automatically by
-   most vendor SDK installers).
-2. Vendor bundles imported into OpenCapture's SHA-256-verified app-data state
-   under ``~/.opencapture/adapters/cti/<vendor>/``.
-
-To register a local or custom vendor producer bundle (including its ``.cti``
-producer and any required sibling runtime libraries or licenses) and verify
-discovery, run:
+If your vendor SDK does not populate ``GENICAM_GENTL64_PATH``, or if you need
+to pin a specific producer bundle, import the ``.cti`` file along with its
+required runtime libraries and licenses:
 
 .. code-block:: console
 
    opencapture install-cti <vendor> path/to/producer.cti [sibling_libs ...]
+
+Verify that OpenCapture detects the producer and any attached hardware:
+
+.. code-block:: console
+
    opencapture devices
 
-.. note::
+Check the ``producers`` and ``issues`` fields in the JSON output.
 
-   On Windows and Linux, RAM-buffered captures check available host memory
-   and enforce an 80% memory budget before recording. On macOS, automatic
-   available-RAM inspection is unavailable, so monitor host memory usage
-   manually on large runs.
+Start OpenCapture
+-----------------
 
-Starting OpenCapture
---------------------
-
-Launch the local browser workspace on ``http://127.0.0.1:5000``:
+Run OpenCapture without arguments to launch the browser workspace at
+``http://127.0.0.1:5000``:
 
 .. code-block:: console
 
    opencapture
 
-To explore the workspace without physical cameras or an OpenSync device,
-start in simulated demo mode:
+Pass ``--demo`` to practice workflows with simulated cameras and a simulated
+OpenSync synchronizer:
 
 .. code-block:: console
 
    opencapture serve --demo --port 5107
 
-To verify the integrity of the local ``~/.opencapture`` app-data manifest:
+Pass ``--verify-state`` to check every file under ``~/.opencapture/`` against
+its SHA-256 manifest:
 
 .. code-block:: console
 
    opencapture serve --verify-state
+
+.. note::
+
+   On Windows and Linux, OpenCapture inspects free host RAM before every
+   RAM-buffered capture and rejects runs that exceed 80% of available memory.
+   Automatic free-memory inspection is not available on macOS; monitor host
+   memory usage manually during large captures.

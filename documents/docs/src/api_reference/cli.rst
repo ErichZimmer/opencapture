@@ -1,7 +1,7 @@
-Command-Line Interface
+Command-line interface
 ======================
 
-Invoke OpenCapture with the ``opencapture`` console script or
+Run OpenCapture using the ``opencapture`` console script or
 ``python -m opencapture``. Running ``opencapture`` with no arguments is
 equivalent to ``opencapture serve``.
 
@@ -28,7 +28,7 @@ Starts the local Flask workspace server on loopback ``127.0.0.1``.
    * - Option
      - Description
    * - ``--projects DIRECTORY``
-     - Suggested capture-host parent directory for project folders. Overrides
+     - Capture-host parent directory for project folders. Overrides
        ``OPENCAPTURE_PROJECT_ROOT``.
    * - ``--demo``
      - Use deterministic simulated cameras and synchronizer fixtures.
@@ -38,21 +38,21 @@ Starts the local Flask workspace server on loopback ``127.0.0.1``.
      - Override camera trigger wiring, logic level, pulse width, or qualified
        ``*TRG`` firmware builds for physical calibration.
    * - ``--calibration-adapters MODULE:FACTORY``
-     - Supply a callable factory returning camera and synchronizer adapter
-       objects for calibration.
+     - Callable factory returning camera and synchronizer adapter objects for
+       calibration.
    * - ``--install-adapter ID FILE.py``
-     - Validate, load, and install a local Python adapter into
+     - Validate and install a local Python adapter into
        ``~/.opencapture/adapters/``, update its SHA-256 manifest entry, and
        exit.
    * - ``--verify-state``
-     - Verify all managed files in ``~/.opencapture`` against the manifest
-       and exit.
+     - Verify all managed files in ``~/.opencapture/`` against the SHA-256
+       manifest and exit.
 
 ``opencapture validate``
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 Validates an Experiment YAML v2 file and prints the resolved acquisition plan
-as JSON without creating a dataset or contacting hardware.
+as JSON without creating output files or contacting hardware.
 
 .. code-block:: console
 
@@ -61,25 +61,24 @@ as JSON without creating a dataset or contacting hardware.
 ``opencapture run``
 ^^^^^^^^^^^^^^^^^^^
 
-Validates an Experiment YAML v2 file and executes a finite capture run on
-physical hardware or simulated fixtures.
+Validates an Experiment YAML v2 file and runs a finite capture on physical
+hardware or simulated fixtures.
 
 .. code-block:: console
 
    opencapture run experiment.yaml [--simulate] --projects DIRECTORY
 
-* ``--simulate`` runs the plan against deterministic simulated devices and
-  writes a complete dataset.
+* Pass ``--simulate`` to run against deterministic simulated devices and write
+  a complete dataset.
 * Press ``Ctrl+C`` to request a controlled stop and drain buffered frames.
 
 ``opencapture devices``
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Runs discovery across all registered camera and synchronizer adapters under
-the host acquisition lock and prints a JSON inventory (``devices``,
-``cameraDevices``, ``producers``, and ``issues``). For the default GenICam
-adapter, producers are discovered from ``GENICAM_GENTL64_PATH`` and any
-managed bundles registered via ``install-cti``.
+Runs discovery across registered camera and synchronizer adapters under the
+host acquisition lock and prints JSON with ``devices``, ``cameraDevices``,
+``producers``, and ``issues``. GenICam adapters search
+``GENICAM_GENTL64_PATH`` and managed bundles installed via ``install-cti``.
 
 .. code-block:: console
 
@@ -88,8 +87,8 @@ managed bundles registered via ``install-cti``.
 ``opencapture install-cti``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Imports a vendor GenTL producer bundle (``.cti`` files, runtime dependencies,
-and licenses) into ``~/.opencapture/adapters/cti/<vendor>/`` and updates the
+Imports a vendor GenTL producer bundle (``.cti`` files, runtime libraries, and
+licenses) into ``~/.opencapture/adapters/cti/<vendor>/`` and updates the
 SHA-256 manifest.
 
 .. code-block:: console
@@ -106,24 +105,24 @@ Exit codes and environment variables
    * - Item
      - Meaning
    * - Exit code ``0``
-     - Command succeeded (for ``run``, capture finalized with outcome
-       ``success`` and all eligible frames saved).
+     - Command succeeded. For ``run``, outcome is ``success`` and all eligible
+       frames were saved.
    * - Exit code ``1``
-     - Capture run aborted, failed, or interrupted before completion.
+     - Capture run aborted, failed, or was interrupted before completion.
    * - Exit code ``2``
-     - Rejected CLI arguments, invalid experiment YAML, missing root, or
-       busy host lock.
+     - Invalid CLI arguments, rejected experiment YAML, missing capture root,
+       or busy host lock.
    * - ``OPENCAPTURE_PROJECT_ROOT``
-     - Default authorized capture root when ``--projects`` is omitted.
+     - Default capture root when ``--projects`` is omitted.
    * - ``OPENCAPTURE_PROFILE_ROOT``
-     - Optional standalone profile directory outside ``~/.opencapture`` used
-       by ``opencapture serve``.
+     - Standalone profile directory outside ``~/.opencapture/`` used by
+       ``opencapture serve``.
    * - ``OPENCAPTURE_HOST_LOCK``
-     - Custom path for the shared host acquisition lock file (defaults to
+     - Custom path for the shared host acquisition lock (defaults to
        ``opencapture-acquisition.lock`` in the OS temp directory).
    * - ``GENICAM_GENTL64_PATH``
-     - Standard 64-bit GenTL producer search path scanned by the default
-       ``genicam`` adapter in addition to managed ``install-cti`` bundles.
+     - 64-bit GenTL producer search path scanned by ``generic_genicam`` and
+       ``basler`` in addition to managed ``install-cti`` bundles.
 
 Python entry point
 ------------------

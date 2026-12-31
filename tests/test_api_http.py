@@ -614,7 +614,7 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
 
         custom_cam = {
             'name': 'Bench Camera 1000',
-            'adapter': 'genicam',
+            'adapter': 'generic_genicam',
             'resolutionX': 1280,
             'resolutionY': 1024,
             'bitDepths': ['Mono8', 'Mono12'],
@@ -772,7 +772,8 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         self.assertIn('revision', library_data)
         self.assertIn('adapters', library_data)
         adapter_ids = {row['id'] for row in library_data['adapters']}
-        self.assertIn('genicam', adapter_ids)
+        self.assertIn('basler', adapter_ids)
+        self.assertIn('generic_genicam', adapter_ids)
         self.assertIn('opensync', adapter_ids)
 
         workspace = self.open_sample('jet-experiment')

@@ -1,9 +1,9 @@
-API Reference
+API reference
 =============
 
-This reference covers the OpenCapture command-line interface, Experiment YAML
-v2 schema, TIFF dataset format, and public Python modules. For guided setup
-and laboratory workflows, see the :doc:`User Guide <../users_guide/index>`.
+Reference documentation for the OpenCapture CLI, Experiment YAML v2 schema,
+TIFF dataset layout, and public Python modules. For guided setup and bench
+procedures, see the :doc:`User Guide <../users_guide/index>`.
 
 CLI and file formats
 --------------------
@@ -18,9 +18,7 @@ CLI and file formats
 Python API
 ----------
 
-The module pages below document the core Python interfaces exported by
-``opencapture``. Signatures and docstrings are extracted directly from this
-repository.
+Signatures and docstrings below are extracted from the ``opencapture`` package.
 
 .. toctree::
    :maxdepth: 1

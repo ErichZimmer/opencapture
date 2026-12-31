@@ -14,25 +14,24 @@ from harvesters.core import Callback, ParameterKey, ParameterSet
 from harvesters.util.pfnc import dict_by_ints
 from PIL import Image
 
-from opencapture.adapters.camera import (
+from ..validation import ProjectError, gentl_identity
+from .camera import (
     DEFAULT_DRAIN_TIMEOUT,
     CameraAdapter,
     Frame,
     StreamEvent,
     sensor_requested,
 )
-from opencapture.adapters.cti import (
+from .cti import (
     camera_route,
     open_producer,
     producer_paths,
 )
-from opencapture.validation import ProjectError, gentl_identity
 
 
 __all__ = [
     'GenICamAdapter',
     'GenTLStream',
-    'camera_adapter',
 ]
 
 _MONO_DTYPES = {
@@ -41,12 +40,10 @@ _MONO_DTYPES = {
     'Mono12': np.dtype('uint16'),
     'Mono16': np.dtype('uint16'),
 }
-_SEQUENCER_CONFIG_NODES = (
-    'SequencerSetSelector',
-    'SequencerPathSelector',
-    'SequencerTriggerSource',
-    'SequencerSetNext',
-    'SequencerSetSave',
+_LIVE_FRAME_RATE_NODES = (
+    'ResultingFrameRate',
+    'ResultingFrameRateAbs',
+    'AcquisitionResultingFrameRate',
 )
 
 
@@ -196,6 +193,24 @@ def _numeric_tolerance(node, default: float = 0.0) -> float:
 
 
 class GenICamAdapter(CameraAdapter):
+    """
+    Shared GenICam/GenTL camera adapter for single-shutter acquisition.
+
+    Provides GenTL producer discovery, Harvester session management, SFNC
+    output configuration (pixel format, gain, sensor binning, ROI, exposure),
+    hardware triggering, chunk-counter/overtrigger diagnostics, and
+    single-shutter double-pulse timing validation.
+
+    PIV shutter sequencer modes are vendor-specific and are not implemented
+    on this base class; subclass ``GenICamAdapter`` and override
+    ``configure_shutter()`` and the sequencer hooks to add vendor PIV
+    sequencer support.
+    """
+
+    @staticmethod
+    def _enum_available(node, name: str) -> bool:
+        return _enum_entry_available(node, name)
+
     @classmethod
     def discover_producers(cls) -> list[Path]:
         return _gentl64_producers()
@@ -224,7 +239,7 @@ class GenICamAdapter(CameraAdapter):
         cls,
         producers: Sequence[Path] | None = None,
     ) -> tuple[list[dict], list[str]]:
-        from opencapture.adapters.discovery import scan_genicam
+        from .discovery import scan_genicam
 
         if producers is None:
             producers = cls.producer_paths()
@@ -437,17 +452,19 @@ class GenICamAdapter(CameraAdapter):
             self.resources.close()
 
     def configure_shutter(self, mode: str) -> None:
-        if mode == 'piv_fixed':
+        if mode == 'single':
+            self.shutter_mode = 'single'
+            return
+        if mode in ('piv_adjustable', 'piv_fixed'):
             msg = (
-                'GenICam PIV shutter uses an adjustable first exposure; '
-                'disable Fixed Exposures in the camera profile.'
+                'Generic GenICam adapter supports single-shutter mode only; '
+                'select a vendor-specific adapter (for example Basler) for '
+                'PIV shutter mode.'
             )
             raise ValueError(msg)
-        if mode not in ('single', 'piv_adjustable'):
-            msg = f'Unsupported shutter mode {mode!r}.'
-            raise ValueError(msg)
 
-        self.shutter_mode = mode
+        msg = f'Unsupported shutter mode {mode!r}.'
+        raise ValueError(msg)
 
     def _check_bit_depth(self, pixel_format: str) -> None:
         if pixel_format not in _MONO_DTYPES:
@@ -687,20 +704,32 @@ class GenICamAdapter(CameraAdapter):
         )
         return applied
 
+    def _get_live_frame_rate(self) -> float:
+        for name in _LIVE_FRAME_RATE_NODES:
+            node = self.optional(name)
+            if node is not None:
+                frame_rate = float(node.value)
+                if frame_rate <= 0:
+                    msg = f'{self.serial}: {name} must be positive.'
+                    raise ValueError(msg)
+                return frame_rate
+
+        rate_node = self.optional('AcquisitionFrameRate')
+        if rate_node is not None:
+            frame_rate = float(rate_node.max)
+            if frame_rate <= 0:
+                msg = (
+                    f'{self.serial}: AcquisitionFrameRate max '
+                    'must be positive.'
+                )
+                raise ValueError(msg)
+            return frame_rate
+
+        msg = f'{self.serial}: ResultingFrameRate is unavailable.'
+        raise ValueError(msg)
+
     def _get_second_exposure(self) -> float:
-        rate_node = self.optional('ResultingFrameRate')
-        if rate_node is None:
-            rate_node = self.optional('ResultingFrameRateAbs')
-        if rate_node is None:
-            msg = f'{self.serial}: ResultingFrameRate is unavailable.'
-            raise ValueError(msg)
-
-        frame_rate = float(rate_node.value)
-        if frame_rate <= 0:
-            msg = f'{self.serial}: ResultingFrameRate must be positive.'
-            raise ValueError(msg)
-
-        return 1_000_000.0 / frame_rate
+        return 1_000_000.0 / self._get_live_frame_rate()
 
     def _write_sequencer_exposure(self, exposure_us: float) -> None:
         node = self.optional('ExposureTime')
@@ -720,72 +749,32 @@ class GenICamAdapter(CameraAdapter):
             raise ValueError(msg)
 
     def _setup_sequencer_exposure_1(self, exposure_us: float) -> None:
-        self.nodes.SequencerSetSelector.value = 0
-        self._write_sequencer_exposure(exposure_us)
-
-        self.nodes.SequencerPathSelector.value = 0
-        source = self.nodes.SequencerTriggerSource
-        if _enum_entry_available(source, 'SoftwareSignal1'):
-            source.value = 'SoftwareSignal1'
-        elif _enum_entry_available(source, 'Off'):
-            source.value = 'Off'
-
-        self.nodes.SequencerPathSelector.value = 1
-        source.value = 'FrameStart'
-        self.nodes.SequencerSetNext.value = 1
-
-        self.nodes.SequencerSetSave.execute()
+        msg = (
+            'PIV sequencer is not implemented on the Generic GenICam '
+            'adapter; use a vendor-specific GenICamAdapter subclass.'
+        )
+        raise NotImplementedError(msg)
 
     def _setup_sequencer_exposure_2(self, exposure_us: float) -> None:
-        self.nodes.SequencerSetSelector.value = 1
-        self._write_sequencer_exposure(exposure_us)
-
-        self.nodes.SequencerPathSelector.value = 1
-        self.nodes.SequencerSetNext.value = 0
-
-        self.nodes.SequencerSetSave.execute()
+        msg = (
+            'PIV sequencer is not implemented on the Generic GenICam '
+            'adapter; use a vendor-specific GenICamAdapter subclass.'
+        )
+        raise NotImplementedError(msg)
 
     def _setup_sequencer(self, exp1_us: float, exp2_us: float) -> None:
-        self._unlock_sequencer()
-        try:
-            missing = [
-                name
-                for name in _SEQUENCER_CONFIG_NODES
-                if self.optional(name) is None
-            ]
-            if missing:
-                names = ', '.join(missing)
-                msg = (
-                    f'{self.serial}: PIV sequencer requires unavailable '
-                    f'features ({names}).'
-                )
-                raise ValueError(msg)
-
-            self._setup_sequencer_exposure_1(exp1_us)
-            self._setup_sequencer_exposure_2(exp2_us)
-            start_set = self.optional('SequencerSetStart')
-            if start_set is not None:
-                start_set.value = 0
-        except Exception:
-            self._disable_sequencer()
-            raise
-
-        self._lock_sequencer()
+        msg = (
+            'PIV sequencer is not implemented on the Generic GenICam '
+            'adapter; use a vendor-specific GenICamAdapter subclass.'
+        )
+        raise NotImplementedError(msg)
 
     def _set_exposure_1(self, exposure_us: float) -> None:
-        self._unlock_sequencer()
-        try:
-            self.nodes.SequencerSetSelector.value = 0
-            loader = self.optional('SequencerSetLoad')
-            if loader is not None:
-                loader.execute()
-            self._write_sequencer_exposure(exposure_us)
-            self.nodes.SequencerSetSave.execute()
-        except Exception:
-            self._disable_sequencer()
-            raise
-
-        self._lock_sequencer()
+        msg = (
+            'PIV sequencer is not implemented on the Generic GenICam '
+            'adapter; use a vendor-specific GenICamAdapter subclass.'
+        )
+        raise NotImplementedError(msg)
 
     def check_capture_timing(
         self,
@@ -894,6 +883,10 @@ class GenICamAdapter(CameraAdapter):
 
 
 class GenTLStream:
+    """
+    CameraStream implementation backed by a GenICamAdapter and GenTL buffer.
+    """
+
     requires_complete_sequence = True
 
     def __init__(
@@ -1372,6 +1365,3 @@ class GenTLStream:
 
         if self.owns_session:
             self.adapter.close()
-
-
-camera_adapter = GenICamAdapter

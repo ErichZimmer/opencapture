@@ -1,97 +1,105 @@
-Workspace and Menus
-===================
+Projects and workspace
+======================
 
-Running ``opencapture`` (or ``opencapture serve``) starts a local Flask server
-and serves the browser workspace. All project persistence, device discovery,
-timing validation, and hardware control execute locally on the capture host.
+Start the workspace with ``opencapture`` (or ``opencapture serve --demo`` for
+simulated hardware) and open ``http://127.0.0.1:5000`` in a browser. All
+processing and hardware control run locally on the capture host; the browser
+displays state and sends operator actions.
 
 Workspace layout
 ----------------
 
-On first launch, the workspace opens with **No project open** and initializes
-``~/.opencapture/`` with its SHA-256 manifest, profile library, hardware
-adapters, and project registry (``~/.opencapture/projects/locations.json``).
+When a project is open, the browser console has four regions:
 
-Once a project is open, the workspace is organized into four areas:
-
-* **Top menu bar and status indicator** -- Provides seven menus
-  (**Projects**, **Acquisition**, **Devices**, **Profiles**, **Adapters**,
-  **Utilities**, and **Preferences**) alongside the live workspace status
-  badge (for example, ``Ready`` or ``Acquisition settings saved``).
-* **Project tree** (left) -- Displays the active project folder, including
-  recorded runs under ``images/``, saved calibration sets under
-  ``calibration/`` and ``calibration_history/``, per-device configuration
-  files under ``devices/`` (``cam0.json``--``cam7.json`` and
-  ``opensync.json``), ``project.json``, and ``notes.md``.
-* **Assigned Devices** (lower left) -- Shows each bound camera slot (model,
-  transport, and ``Profile matched`` status) and the assigned synchronizer
+* **Top menu bar and status badge** — Seven menus (**Projects**,
+  **Acquisition**, **Devices**, **Profiles**, **Adapters**, **Utilities**, and
+  **Preferences**) plus the current status indicator (for example, ``Ready``).
+* **Project tree (upper left)** — Shows ``images/``, ``calibration/``,
+  ``calibration_history/``, ``devices/`` (``cam0.json`` through ``cam7.json``
+  and ``opensync.json``), ``project.json``, and ``notes.md``.
+* **Assigned Devices (lower left)** — Displays each bound camera slot's model,
+  transport, and ``Profile matched`` status, plus the assigned synchronizer's
   connection state.
-* **Image Viewer** (right) -- Previews selected project or calibration TIFFs
-  offline, offers **Download original TIFF**, and hosts the live progress and
-  review bar during capture runs.
+* **Image Viewer (right)** — Renders saved TIFFs offline with optional display
+  autoscaling, provides **Download original TIFF**, and shows capture progress
+  during active runs.
 
-Projects
---------
+Create a project
+----------------
 
-The **Projects** menu creates, opens, edits, and unregisters experiment
-directories on the capture host.
+Create a separate project for each test campaign or flow condition so
+calibration plates, camera crops, and image runs stay isolated.
 
 .. figure:: ../_static/opencapture_project.png
    :alt: Projects menu dropdown showing Create Project, Load Project, Project Settings, and Remove Projects.
    :class: opencapture-hero
-   :width: 60%
+   :width: 55%
    :align: center
 
-   The **Projects** menu dropdown.
+   The **Projects** menu.
 
-``Create Project...``
-^^^^^^^^^^^^^^^^^^^^^
+1. Select **Projects → Create Project...**.
 
-Opens the **Create Project** dialog with **Properties** and **Notes** tabs:
+   .. figure:: ../_static/opencapture_project_create.png
+      :alt: Create Project dialog Properties tab showing project name, parent folder, project type, image layout, time zone, experiment ID, and operator fields.
+      :class: opencapture-hero
+      :width: 72%
+      :align: center
 
-* **Properties** -- Sets **Project name**, **Parent folder** (defaults to
-  ``~/PIV Experiments``, ``--projects DIRECTORY``, or
-  ``OPENCAPTURE_PROJECT_ROOT``, with **Browse...** to pick another directory),
-  computed **Project path**, **Project type** (``Planar`` or ``Stereo``),
-  **Image layout** (``Single folder`` or ``Per camera``, fixed at creation),
-  **Time zone**, and optional **Experiment ID** and **Operator** fields.
-* **Notes** -- Records free-form experiment notes saved with the project and
-  accessible via ``notes.md`` in the project tree.
+      The **Create Project** dialog (**Properties** tab).
 
-.. figure:: ../_static/opencapture_project_create.png
-   :alt: Create Project dialog Properties tab showing project name, parent folder, project type, image layout, time zone, experiment ID, and operator fields.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
+2. Enter a **Project name**. This sets both the display title and folder name.
 
-   The **Create Project** dialog (**Properties** tab).
+3. Confirm **Parent folder** (defaults to ``~/PIV Experiments``,
+   ``--projects DIRECTORY``, or ``OPENCAPTURE_PROJECT_ROOT``), or click
+   **Browse...** to choose another directory outside ``~/.opencapture/``.
+   Check **Project path** to verify the resolved path.
 
-.. figure:: ../_static/opencapture_project_notes.png
-   :alt: Create Project dialog Notes tab showing the project notes text editor.
-   :class: opencapture-hero
-   :width: 68%
-   :align: center
+4. Choose **Project type** (``Planar`` or ``Stereo``).
 
-   The **Create Project** dialog (**Notes** tab).
+5. Choose **Image layout**:
 
-``Load Project...`` and ``Project Settings...``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   * ``Single folder`` writes every camera into ``images/`` inside each run
+     (for example, ``cam0_img_000001_a.tif``).
+   * ``Per camera`` writes separate ``images/camN/`` subdirectories per
+     camera. Choose this for multi-camera stereo or multi-view workflows.
 
-* **Load Project...** -- Opens a host folder picker to register and open an
-  existing directory containing ``project.json`` (``setupVersion: 2``).
-* **Project Settings...** -- Reopens the **Properties** and **Notes** tabs for
-  the active project so you can update its name, ``Planar``/``Stereo`` type,
-  time zone, experiment ID, operator, or notes (the TIFF image layout chosen
-  at creation remains fixed).
+   .. note::
 
-``Remove Projects...``
-^^^^^^^^^^^^^^^^^^^^^^
+      **Image layout** cannot be changed after project creation. All runs
+      inside a project share one directory layout.
 
-Opens **Remove Projects**, listing every registered project name and directory
-path. Unregistering projects removes them from
-``~/.opencapture/projects/locations.json`` while leaving their files intact by
-default; checking **Remove data** permanently deletes the selected project
-folders from disk when no capture is active.
+6. Fill in **Time zone**, **Experiment ID**, and **Operator** as needed for
+   traceability.
+
+7. Switch to the **Notes** tab and record conditions that hardware cannot log
+   automatically: tunnel velocity, seeding material, lens focal length and
+   f-stop, optical filter, laser dial setting, or test-section geometry. Notes
+   are stored in ``notes.md`` inside the project folder.
+
+   .. figure:: ../_static/opencapture_project_notes.png
+      :alt: Create Project dialog Notes tab showing the free-form experiment log editor.
+      :class: opencapture-hero
+      :width: 68%
+      :align: center
+
+      The **Create Project** dialog (**Notes** tab).
+
+8. Click **Create** (or save) to initialize the folder and open it in the
+   project tree.
+
+Open or edit an existing project
+--------------------------------
+
+* To register and open an existing folder containing ``project.json``
+  (``setupVersion: 2``)—such as an archived run or a copied demo project—select
+  **Projects → Load Project...** and pick the directory.
+* To update the name, type, time zone, experiment ID, operator, or notes of the
+  active project, select **Projects → Project Settings...**. **Image layout**
+  remains read-only.
+
+Remove a project
+----------------
 
 .. figure:: ../_static/opencapture_project_remove.png
    :alt: Remove Projects dialog listing registered project names and directories with a Remove data checkbox.
@@ -101,279 +109,77 @@ folders from disk when no capture is active.
 
    The **Remove Projects** dialog.
 
-Acquisition
------------
+1. Select **Projects → Remove Projects...**.
+2. Select one or more projects from the list.
+3. Leave **Remove data** unchecked to unregister the project while keeping its
+   folder and TIFFs on disk.
 
-The **Acquisition** menu launches the two capture workflows:
+   .. warning::
 
-* **Acquisition -> PIV Images** -- Configures interframe separation, laser
-  pulse energy or diode pulse duration, pair/sample count, **Free Run** or
-  **Triggered** timing, warm-up triggers, and acquisition mode
-  (``Single exposure``, ``Double Exposure``, or ``Autocorrelation``), with
-  offline **Save**, idle synchronizer **Send**, and RAM-buffered **Start
-  Capture**. See :doc:`acquisition` for the complete walkthrough.
-* **Acquisition -> Calibration Images** -- Opens **Capture Calibration
-  Images** for single-camera **Software Trigger** framing previews and
-  synchronized multi-camera **Timed** or **On trigger** calibration groups
-  with optional Z-position tagging and archived calibration history. See
-  :doc:`calibration` for details.
+      Checking **Remove data** permanently deletes the selected project folders
+      and all recorded images from disk. Use it only for scratch or test
+      projects. Deletion is blocked while a capture or calibration session is
+      active on that project.
 
-Devices
--------
+4. Confirm removal.
 
-The **Devices** menu binds discovered hardware to the active project and
-inspects adapter discovery results.
+Inspect timing offline
+----------------------
 
-.. figure:: ../_static/opencapture_devices.png
-   :alt: Devices menu dropdown showing Assign Cameras, Assign Synchronizers, and Discovery Details.
-   :class: opencapture-hero
-   :width: 60%
-   :align: center
-
-   The **Devices** menu dropdown.
-
-``Assign Cameras...`` and ``devices/camN.json``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-**Assign Cameras** scans active camera adapters (**Refresh**), displays each
-detected camera's transport and GenTL producer (for example, ``USB3`` via
-``ProducerU3V.cti``), model and serial number, **Camera profile** selector,
-and **Project slot** (``cam0``--``cam7``). When saving a connected camera,
-OpenCapture opens the camera to verify that its sensor dimensions match the
-profile's ``resolutionX`` and ``resolutionY``, then marks ``Profile matched``
-under **Assigned Devices**.
-
-.. figure:: ../_static/opencapture_devices_cam.png
-   :alt: Assign Cameras dialog showing a detected USB3 Basler acA2500-60um bound to profile acA2500-60um and slot cam0.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
-
-   The **Assign Cameras** dialog.
-
-Once assigned, select ``devices/camN.json`` in the project tree to edit
-per-camera output parameters offline without opening hardware:
-
-* **Exposure (us)** -- Whole microseconds within the assigned profile bounds.
-* **Bit Depth** -- Unpacked monochrome pixel format supported by the profile.
-* **Gain (dB)** -- Manual gain within profile limits (auto-gain disabled where
-  supported).
-* **Sensor Binning** -- Optional 2x2 sensor sum (restored to 1x1 on cleanup).
-* **Region of interest** -- Inclusive ``xStart``, ``yStart`` and exclusive
-  ``xEnd``, ``yEnd`` crop in output pixels, or blank for full frame.
-
-``Assign Synchronizers...`` and ``devices/opensync.json``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-**Assign Synchronizer** manages synchronizer registration and channel routing:
-
-* **Unregistered / Registered Devices** -- Associates a detected synchronizer
-  (displaying its serial port and ``*IDN?`` identity string) with a
-  **Device profile** via **Register**, or releases it with **Unregister**.
-* **Laser profile** -- Selects the diode or flashlamp profile governing
-  illumination pulse timing for the project.
-* **Output assignments** -- Maps each hardware output channel to a role
-  (``Flashlamp 1/2``, ``Q-switch 1/2``, ``Diode 1``, ``cam0``--``cam7``, or
-  ``Unassigned``), logic **Output mode** (``LVTTL (3.3 V)`` or ``TTL (5 V)``),
-  and per-channel external **Gated** enable, alongside trigger and gate input
-  polarity and voltage thresholds saved with ``devices/opensync.json``.
-
-.. figure:: ../_static/opencapture_devices_sync.png
-   :alt: Assign Synchronizer dialog showing a registered OpenSync device on COM6, EverGreen 200 laser profile, and output channel assignments.
-   :class: opencapture-hero
-   :width: 75%
-   :align: center
-
-   The **Assign Synchronizer** dialog.
-
-``Discovery Details...``
-^^^^^^^^^^^^^^^^^^^^^^^^
-
-Opens **Device Discovery**, listing the total number of detected cameras and
-synchronizers, their reported names, serial numbers, and ports, every active
-GenTL ``.cti`` producer path scanned on the host, and any adapter or producer
-diagnostic messages, with a **Refresh** button to rescan under the host lock.
-
-.. figure:: ../_static/opencapture_devices_discover.png
-   :alt: Device Discovery dialog showing a detected Basler acA2500-60um camera, an OpenSync synchronizer on COM6, and active Basler GenTL producer paths.
-   :class: opencapture-hero
-   :width: 68%
-   :align: center
-
-   The **Device Discovery** dialog.
-
-Profiles
---------
-
-The **Profiles** menu edits the shared equipment library stored under
-``~/.opencapture/profiles/`` (or a standalone directory specified by
-``OPENCAPTURE_PROFILE_ROOT``).
-
-.. figure:: ../_static/opencapture_profiles.png
-   :alt: Profiles menu dropdown showing Camera Profiles, Synchronizer Profiles, and Laser Profiles.
-   :class: opencapture-hero
-   :width: 60%
-   :align: center
-
-   The **Profiles** menu dropdown.
-
-``Camera Profiles...``
-^^^^^^^^^^^^^^^^^^^^^^
-
-Defines reusable camera capabilities offline: **Profile name**, camera
-**Adapters** binding (such as ``GenICam``), **Resolution**
-(``Resolution X (px)``, ``Resolution Y (px)``), **Supported bit depths**
-(``Mono8`` required; optional ``Mono10`` and ``Mono12``), **2x2 Binning**
-(``Sensor Binning``), **Gain** bounds (dB), **Trigger** input line, TTL width,
-and delay, **Single shutter** exposure bounds, optional native **PIV shutter**
-settings (fixed or adjustable ``Exposure 1``), and **Timing by bit depth**
-(``Min interframe time (us)``, ``Max FPS · Single shutter``, and
-``Max FPS · Double shutter``).
-
-.. figure:: ../_static/opencapture_profiles_camera.png
-   :alt: Camera Profiles dialog showing acA2500-60um resolution, supported bit depths, binning, gain, trigger, shutter, and timing by bit depth settings.
-   :class: opencapture-hero
-   :width: 76%
-   :align: center
-
-   The **Camera Profiles** editor.
-
-``Synchronizer Profiles...``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Declares the synchronizer **Profile name**, **Adapters** driver (such as
-``OpenSync``), **Output channels** count, **External trigger** and
-**External gate** support, and inclusive **Trigger rate limits** (minimum and
-maximum Hz for internal and external triggers).
-
-.. figure:: ../_static/opencapture_profiles_sync.png
-   :alt: Synchronizer Profiles dialog showing OpenSync with 8 output channels, external trigger and gate checkboxes, and trigger rate limits.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
-
-   The **Synchronizer Profiles** editor.
-
-``Laser Profiles...``
-^^^^^^^^^^^^^^^^^^^^^
-
-Configures either **Flashlamp** or **Diode** illumination profiles:
-
-* **Flashlamp** -- Sets **Pulse separation** bounds, per-cavity
-  **Oscillator 1** and **Oscillator 2** timing (``Flashlamp TTL pulse width``,
-  ``Q-switch TTL pulse width``, ``Q-switch to light delay``, and
-  ``Lamp-to-Q-switch delay`` at full and low output), and **Repetition
-  frequency** (``Minimum frequency`` and ``Fundamental frequency``).
-* **Diode** -- Sets optional **Pulse separation** bounds, **Pulse duration**
-  bounds, and **Repetition frequency** minimum and maximum limits.
-
-.. figure:: ../_static/opencapture_profiles_laser_flashlamp.png
-   :alt: Laser Profiles dialog in Flashlamp mode showing pulse separation, dual-oscillator flashlamp and Q-switch delays, and repetition frequency.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
-
-   The **Laser Profiles** editor (**Flashlamp** mode).
-
-.. figure:: ../_static/opencapture_profiles_laser_diode.png
-   :alt: Laser Profiles dialog in Diode mode showing pulse separation, pulse duration, and repetition frequency limits.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
-
-   The **Laser Profiles** editor (**Diode** mode).
-
-Adapters
---------
-
-The **Adapters** menu opens **Manage Adapters...** and also lists quick-access
-shortcuts for each installed hardware adapter (``GenICam``, ``OpenSync``, and
-any custom adapters).
-
-.. figure:: ../_static/opencapture_adapters.png
-   :alt: Adapters menu dropdown showing Manage Adapters along with shortcuts for GenICam and OpenSync.
-   :class: opencapture-hero
-   :width: 60%
-   :align: center
-
-   The **Adapters** menu dropdown.
-
-In the **Adapters** dialog, you can inspect an adapter's **Installed path**
-under ``~/.opencapture/adapters/``, rename it, click **New Adapter** to add a
-custom ``CameraAdapter`` or ``SynchronizerAdapter`` module, or click
-**Browse...** to validate, load, and hash-index a replacement ``.py`` file.
-
-.. figure:: ../_static/opencapture_adapters_manage.png
-   :alt: Adapters dialog showing installed GenICam and OpenSync adapters, installed path, and Python file browser.
-   :class: opencapture-hero
-   :width: 72%
-   :align: center
-
-   The **Adapters** management dialog.
-
-Utilities
----------
-
-The **Utilities** menu provides offline timing verification tools for the open
-project.
+Select **Utilities → Visualize Timing** to inspect one sample period relative
+to ``T0`` without sending anything to OpenSync.
 
 .. figure:: ../_static/opencapture_utilities.png
    :alt: Utilities menu dropdown showing Visualize Timing.
    :class: opencapture-hero
-   :width: 60%
+   :width: 55%
    :align: center
 
-   The **Utilities** menu dropdown.
-
-**Utilities -> Visualize Timing** renders one active sequence relative to
-``T0`` directly from saved project settings and assigned profiles without
-contacting hardware. Toggle **Used channels only** or **Full period**, hover
-any channel row to inspect pulse edges, and drag or enter **Cursor A (us)**
-and **Cursor B (us)** to read out ``Δ (B - A)`` pulse separations.
+   The **Utilities** menu.
 
 .. figure:: ../_static/opencapture_utilities_timing.png
-   :alt: Visualize Timing dialog showing synchronizer flashlamp, Q-switch, and camera trigger channels with interactive A/B cursors.
+   :alt: Visualize Timing dialog showing synchronizer output waveforms and interactive A/B cursors.
    :class: opencapture-hero
    :width: 76%
    :align: center
 
-   The **Visualize Timing** utility dialog.
+   The **Visualize Timing** dialog.
 
-Preferences
------------
+* Toggle **Used channels only** to hide unassigned outputs.
+* Toggle **Full period** to switch between the active pulse cluster and the full
+  repetition period.
+* Drag **Cursor A (µs)** and **Cursor B (µs)** (or type exact timestamps) to
+  read the edge-to-edge or center-to-center interval ``Δ (B − A)``.
 
-The **Preferences** menu configures image-viewer display options and run fault
-policies:
+Configure preferences
+---------------------
 
 .. figure:: ../_static/opencapture_preferences.png
-   :alt: Preferences menu dropdown showing Show frame filename, Autoscale images, Continue after frame count faults, Keep images from incomplete captures, and About OpenCapture.
+   :alt: Preferences menu dropdown showing viewer display toggles and fault-handling options.
    :class: opencapture-hero
-   :width: 60%
+   :width: 55%
    :align: center
 
-   The **Preferences** menu dropdown.
+   The **Preferences** menu.
 
-* **Show frame filename** -- Overlays the active TIFF filename inside the
-  Image Viewer.
-* **Autoscale images** -- Stretches preview contrast for display without
-  altering saved 8-bit or 16-bit TIFF pixel values.
-* **Continue after frame count faults** -- Sets ``on_overtrigger: continue``
-  instead of stopping immediately on an overtrigger or frame-count gap.
-* **Keep images from incomplete captures** -- Sets
-  ``keep_incomplete_capture: true`` so buffered frames from an aborted or
-  faulted run are retained for review rather than discarded.
-* **About OpenCapture...** -- Displays version and license details.
+**Viewer options (display only — never alter saved TIFF pixels):**
 
-Host files and locks
---------------------
+* **Show frame filename** — Overlays the active TIFF filename in the Image
+  Viewer.
+* **Autoscale images** — Stretches preview contrast for dim 10-bit or 12-bit
+  images stored in 16-bit TIFF containers.
 
-OpenCapture coordinates concurrent CLI and browser processes using explicit
-lock files:
+**Fault-handling options (saved to ``project.json`` and copied into each run's
+``experiment.yaml``):**
 
-* ``~/.opencapture/projects/locks/registry.lock`` -- Guards project registry
-  updates.
-* ``opencapture-acquisition.lock`` (in the OS temp directory, or set via
-  ``OPENCAPTURE_HOST_LOCK``) -- Serializes hardware discovery, acquisition,
-  calibration, and project removal on the capture host.
-* ``opencapture-project-<hash>.lock`` -- Protects active browser captures
-  and project removal for a specific project directory.
+* **Continue after frame count faults** — Sets ``on_overtrigger: continue``
+  instead of ``stop``. When checked, OpenCapture finishes the remaining
+  triggers after an overtrigger or missing frame while still marking the run
+  ``failure``.
+* **Keep images from incomplete captures** — Sets
+  ``keep_incomplete_capture: true``. When checked, buffered frames from an
+  aborted or faulted run are written to disk (unresolved frames use
+  ``unpaired_XXXXXX.tif``) rather than discarded.
+
+Choose **Preferences → About OpenCapture...** to view the installed version and
+license.

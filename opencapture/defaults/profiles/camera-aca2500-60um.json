@@ -11,7 +11,7 @@
   "minGainDb": 0,
   "maxGainDb": 12,
   "sensorBinning": false,
-  "adapter": "genicam",
+  "adapter": "basler",
   "triggerInput": 4,
   "triggerTtlWidthUs": 100,
   "minExposureUs": 100,

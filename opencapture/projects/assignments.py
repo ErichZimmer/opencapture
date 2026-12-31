@@ -278,11 +278,10 @@ def catalog_index(definitions: dict) -> dict[str, dict[str, dict]]:
 
 
 def device_identity(category: str, device: dict) -> tuple:
-    identity = (device['id'], device.get('adapter'))
     if category == 'cameraDevices':
-        return (*identity, *camera_identity(device))
+        return (device['id'], *camera_identity(device))
 
-    return (*identity, device.get('serial'))
+    return (device['id'], device.get('serial'))
 
 
 def _merge_catalog_devices(category, saved_rows, found_rows, assigned_ids):

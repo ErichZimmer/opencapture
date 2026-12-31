@@ -26,6 +26,7 @@ from opencapture.acquisition.buffer import CaptureBuffer, MIB
 from opencapture.acquisition.simulated import SimulatedDevices
 from opencapture.adapters import (
     CameraAdapter,
+    StreamEvent,
     SynchronizerAdapter,
     SynchronizerCapabilities,
 )
@@ -1111,7 +1112,8 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         manifest = state.manifest()
         self.assertEqual(manifest['schemaVersion'], 1)
         self.assertEqual(manifest['algorithm'], 'sha256')
-        self.assertIn('genicam', manifest['adapters'])
+        self.assertIn('basler', manifest['adapters'])
+        self.assertIn('generic_genicam', manifest['adapters'])
         self.assertIn('opensync', manifest['adapters'])
 
         extra = state.root / 'unindexed.txt'
@@ -1208,27 +1210,37 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
 
         catalog = registry.catalog()
         ids = {entry['id'] for entry in catalog['adapters']}
-        self.assertTrue({'genicam', 'opensync'}.issubset(ids))
+        self.assertTrue(
+            {'basler', 'generic_genicam', 'opensync'}.issubset(ids)
+        )
 
-        genicam_cls = registry.camera('genicam')
+        basler_cls = registry.camera('basler')
+        generic_cls = registry.camera('generic_genicam')
         opensync_cls = registry.synchronizer('opensync')
-        self.assertTrue(issubclass(genicam_cls, CameraAdapter))
+        self.assertTrue(issubclass(generic_cls, CameraAdapter))
+        self.assertTrue(issubclass(basler_cls, generic_cls))
         self.assertTrue(issubclass(opensync_cls, SynchronizerAdapter))
         self.assertIsInstance(
-            selected_camera('genicam', registry)(),
-            genicam_cls,
+            selected_camera('basler', registry)(),
+            basler_cls,
+        )
+        self.assertIsInstance(
+            selected_camera('generic_genicam', registry)(),
+            generic_cls,
         )
         self.assertIs(
             selected_synchronizer('opensync', registry),
             opensync_cls,
         )
-        self.assertIsInstance(genicam_cls.producer_paths(state), list)
+        self.assertIsInstance(generic_cls.producer_paths(state), list)
         opensync_cls.validate_selector('opensync:SYNC001')
 
         with self.assertRaises(ProjectError):
             registry.camera('opensync')
         with self.assertRaises(ProjectError):
-            registry.synchronizer('genicam')
+            registry.synchronizer('basler')
+        with self.assertRaises(ProjectError):
+            registry.synchronizer('generic_genicam')
 
         custom_cam_path = self.tmp / 'custom_cam.py'
         custom_cam_path.write_text(
@@ -1479,14 +1491,16 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
 
 
 class TestGenICamSequencerAdapter(unittest.TestCase):
-    def _build_fake_camera(self):
+    def _build_fake_camera(self, adapter_id: str = 'basler'):
         from unittest.mock import patch
 
         from harvesters.util.pfnc import dict_by_names
 
+        import opencapture.adapters.genicam as genicam_mod
+
         mono8 = dict_by_names['Mono8']
         registry = AdapterRegistry.available(STARTER)
-        module = registry.load('genicam')
+        module = registry.load(adapter_id)
 
         class _Entry:
             def __init__(self, available: bool = True) -> None:
@@ -1677,7 +1691,7 @@ class TestGenICamSequencerAdapter(unittest.TestCase):
         class _FakeBuffer:
             def __init__(self, frame_id, edge_count, nodes) -> None:
                 self.payload_type = (
-                    module.gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE
+                    genicam_mod.gentl.PAYLOADTYPE_INFO_IDS.PAYLOAD_TYPE_IMAGE
                 )
                 self.pixel_format = mono8
                 self.width = 8
@@ -1740,7 +1754,7 @@ class TestGenICamSequencerAdapter(unittest.TestCase):
         adapter.acquirer = acquirer
         adapter.nodes = nodes
         is_avail = patch.object(
-            module.genapi,
+            genicam_mod.genapi,
             'is_available',
             lambda node: getattr(node, 'available', True),
         )
@@ -1863,12 +1877,103 @@ class TestGenICamSequencerAdapter(unittest.TestCase):
             self.assertIsNone(stream.read_event())
 
             stream.finish()
-            self.assertEqual(stream.read(), module.StreamEvent.DRAINED)
+            self.assertEqual(stream.read(), StreamEvent.DRAINED)
 
             resets_before = nodes.resets
             stream.close()
             self.assertFalse(adapter._check_lock())
             self.assertGreater(nodes.resets, resets_before)
+
+    def test_generic_genicam_single_shutter_and_vendor_rates(self) -> None:
+        _, adapter, nodes, _, _, is_avail = self._build_fake_camera(
+            'generic_genicam'
+        )
+
+        class _RateNode:
+            def __init__(self, value, high=None):
+                self.value = value
+                self.max = value if high is None else high
+                self.available = True
+
+        with is_avail:
+            adapter.configure_shutter('single')
+            self.assertEqual(adapter.shutter_mode, 'single')
+            with self.assertRaises(ValueError):
+                adapter.configure_shutter('piv_adjustable')
+            with self.assertRaises(ValueError):
+                adapter.configure_shutter('piv_fixed')
+            with self.assertRaises(NotImplementedError):
+                adapter._setup_sequencer(200.0, 16666.7)
+            with self.assertRaises(NotImplementedError):
+                adapter._set_exposure_1(200.0)
+
+            # Fallback chain: ResultingFrameRate -> ResultingFrameRateAbs ->
+            # AcquisitionResultingFrameRate -> AcquisitionFrameRate.max
+            nodes.ResultingFrameRate.available = False
+            nodes.ResultingFrameRateAbs = _RateNode(50.0)
+            self.assertAlmostEqual(
+                adapter._get_second_exposure(),
+                20000.0,
+                places=3,
+            )
+            nodes.ResultingFrameRateAbs.available = False
+            nodes.AcquisitionResultingFrameRate = _RateNode(80.0)
+            self.assertAlmostEqual(
+                adapter._get_second_exposure(),
+                12500.0,
+                places=3,
+            )
+            nodes.AcquisitionResultingFrameRate.available = False
+            nodes.AcquisitionFrameRate = _RateNode(10.0, high=100.0)
+            self.assertAlmostEqual(
+                adapter._get_second_exposure(),
+                10000.0,
+                places=3,
+            )
+
+    def test_discovery_deduplicates_scans_and_omits_adapter_tags(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+
+        import opencapture.adapters.discovery as discovery_mod
+
+        fake_camera = {
+            'id': 'gentl-cti:demo:cam.cti:U3V:0:Basler:40192001',
+            'name': 'Basler acA2500-60um',
+            'model': 'acA2500-60um',
+            'vendor': 'Basler',
+            'serial': '40192001',
+            'port': 'cam.cti · U3V',
+            'connected': True,
+            'connection': 'USB3',
+        }
+        calls = []
+
+        def fake_scan(producers=None):
+            calls.append(producers)
+            return [fake_camera], []
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            state = UserState(tmp / 'state')
+            registry = AdapterRegistry(state)
+            inventory = discovery_mod.DeviceInventory(
+                tmp / 'host.lock',
+                registry,
+            )
+            with (
+                patch.object(discovery_mod, 'scan_genicam', fake_scan),
+                patch(
+                    'opencapture.adapters.opensync.OpenSyncAdapter.scan',
+                    return_value=([], []),
+                ),
+            ):
+                snapshot = inventory.refresh()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(snapshot['cameraDevices']), 1)
+        self.assertNotIn('adapter', snapshot['cameraDevices'][0])
+        self.assertEqual(snapshot['issues'], [])
 
 
 if __name__ == '__main__':

@@ -1,9 +1,8 @@
-Dataset and Frame Index Format
+Dataset and frame index format
 ==============================
 
-Each recorded capture creates a uniquely named ``run_yymmdd_hhmmss/``
-directory under the validated destination (appending ``_1``, ``_2``, ... on
-same-second collisions) containing four components:
+Each recorded capture creates ``run_yymmdd_hhmmss/`` under the validated
+destination (appending ``_1``, ``_2``, and so on for same-second collisions):
 
 .. code-block:: text
 
@@ -16,9 +15,9 @@ same-second collisions) containing four components:
 TIFF filename conventions
 -------------------------
 
-Uncompressed 8-bit (``uint8`` for ``Mono8``) or 16-bit (``uint16`` for
-unpacked ``Mono10``, ``Mono12``, and ``Mono16``) grayscale TIFFs preserve
-original sample values without software scaling or binning.
+Uncompressed 8-bit (``uint8`` for ``Mono8``) or 16-bit (``uint16`` for unpacked
+``Mono10``, ``Mono12``, and ``Mono16``) grayscale TIFFs preserve raw sensor
+values without scaling or software binning.
 
 .. list-table::
    :widths: 30 35 35
@@ -40,15 +39,13 @@ original sample values without software scaling or binning.
      - ``images/cam2/unpaired_000005.tif``
      - ``images/cam2_unpaired_000005.tif``
 
-Each TIFF embeds JSON metadata in TIFF tag 270 (``ImageDescription``)
-recording the frame identity, device frame ID, raw device timestamp ticks,
-and requested pixel format.
+TIFF tag 270 (``ImageDescription``) embeds JSON metadata with frame identity,
+device frame ID, raw device timestamp ticks, and requested pixel format.
 
 ``frames.csv`` schema
 ---------------------
 
-``frames.csv`` is a UTF-8 CSV file with forward-slash relative paths and one
-row per committed TIFF:
+UTF-8 CSV using forward-slash relative paths with one row per committed TIFF:
 
 .. list-table::
    :widths: 28 72
@@ -57,37 +54,37 @@ row per committed TIFF:
    * - Column
      - Description
    * - ``path``
-     - Relative path from the run directory to the TIFF file.
+     - Path to the TIFF relative to the run directory.
    * - ``camera_slot``
-     - Assigned camera alias (``cam0``--``cam7``).
+     - Assigned camera alias (``cam0`` through ``cam7``).
    * - ``acquisition_order``
      - One-based acquisition order within the camera stream.
    * - ``sample``
-     - One-based sample index, or empty when unresolved.
+     - One-based sample index, or empty if unresolved.
    * - ``exposure_role``
-     - Exposure role (``single_exposure``, ``autocorrelation``, ``A``,
-       ``B``), or empty when unresolved.
+     - ``single_exposure``, ``autocorrelation``, ``A``, ``B``, or empty if
+       unresolved.
    * - ``device_frame_id``
-     - Camera-reported frame identifier, or empty when unavailable.
+     - Camera-reported frame identifier, or empty if unavailable.
    * - ``device_timestamp_ticks``
-     - Raw device timestamp ticks, or empty when unavailable.
+     - Raw device timestamp ticks, or empty if unavailable.
    * - ``interframe_us``
-     - Programmed interframe separation in microseconds (empty for
-       ``single_exposure`` runs).
+     - Programmed interframe separation in µs (empty for ``single_exposure``).
 
 ``experiment.yaml`` and ``run.yaml``
 ------------------------------------
 
-* ``experiment.yaml`` stores the complete, frozen ``CapturePlan`` including
-  resolved equipment profiles, programmed synchronizer sequence, camera
-  serials, and expected frame counts. It can be replayed directly with
-  ``opencapture run``.
-* ``run.yaml`` (``schema_version: 1``) is created initially in the
-  ``Preparing`` state and replaced atomically after device drain, TIFF flush,
-  and cleanup complete. It records ``run_id``, ``capture_source``
-  (``hardware``, ``simulated``, or ``unspecified``), ``state``, ``outcome``,
-  UTC ``timestamps``, ``completed_samples`` and planned ``samples``,
-  per-camera expected/received/saved/overtrigger counts,
-  ``synchronizer_apply`` transcripts, ``camera_diagnostics``,
-  ``terminal_confirmed``, ``stop_requested``, ``abort_source``, ``faults``,
-  ``buffer_in_ram``, and ``discarded_frames``.
+``experiment.yaml``
+   Frozen ``CapturePlan`` containing resolved equipment profiles, synchronizer
+   sequence, camera serials, and expected frame counts. Replay directly with
+   ``opencapture run``.
+
+``run.yaml`` (``schema_version: 1``)
+   Written in ``Preparing`` state and atomically replaced after drain, TIFF
+   flush, and cleanup complete. Records ``run_id``, ``capture_source``
+   (``hardware``, ``simulated``, or ``unspecified``), ``state``, ``outcome``,
+   UTC ``timestamps``, ``completed_samples``, planned ``samples``, per-camera
+   expected/received/saved/overtrigger counts, ``synchronizer_apply``
+   transcripts, ``camera_diagnostics``, ``terminal_confirmed``,
+   ``stop_requested``, ``abort_source``, ``faults``, ``buffer_in_ram``, and
+   ``discarded_frames``.

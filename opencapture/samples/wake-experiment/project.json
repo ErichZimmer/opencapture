@@ -75,8 +75,7 @@
         "id": "opensync:SYNC001",
         "name": "OpenSync",
         "port": "COM7",
-        "serial": "SYNC001",
-        "adapter": "opensync"
+        "serial": "SYNC001"
       }
     ],
     "profiles": [
@@ -127,8 +126,7 @@
         "port": "Port 7",
         "defaultProfileId": "camera-a2a1920-160umbas",
         "model": "a2A1920-160umBAS",
-        "vendor": "Basler",
-        "adapter": "genicam"
+        "vendor": "Basler"
       }
     ],
     "cameraProfiles": [
@@ -144,7 +142,7 @@
         "minGainDb": 0,
         "maxGainDb": 48,
         "sensorBinning": true,
-        "adapter": "genicam",
+        "adapter": "generic_genicam",
         "triggerInput": 1,
         "triggerTtlWidthUs": 100,
         "minExposureUs": 100,

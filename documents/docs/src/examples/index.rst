@@ -1,36 +1,41 @@
 :html_theme.sidebar_secondary.remove:
 
-Examples (experiments)
-======================
+Examples
+========
 
-OpenCapture ships with two self-contained sample projects that you can open
-immediately in simulated demo mode, and reserves the gallery below for
-documented laboratory experiments.
+OpenCapture includes two sample projects for immediate testing in simulated
+demo mode.
 
 Bundled sample projects
 -----------------------
 
-The installed ``opencapture`` package includes two ready-to-load project
-folders under ``opencapture/samples/``:
+Both sample folders ship inside ``opencapture/samples/``:
 
-* ``jet-experiment`` -- A double-exposure (A/B pair) flashlamp PIV project
-  configured for 100 samples at 1 Hz with a 500 us interframe time,
-  ``Single folder`` TIFF layout, synthetic A/B jet images, a calibration
-  frame, and a matching ``experiment.yaml``.
-* ``wake-experiment`` -- A single-camera single-exposure wake project
-  (5 samples at 1 Hz, ``Single folder`` layout) with saved camera settings,
-  a synthetic wake image, and a calibration frame.
+.. list-table::
+   :widths: 24 76
+   :header-rows: 1
 
-Locate the bundled samples in your active Python environment:
+   * - Project
+     - Contents
+   * - ``jet-experiment``
+     - Double-exposure (A/B) flashlamp PIV project (100 samples, 1 Hz, 500 µs
+       interframe time, ``Single folder`` layout), synthetic jet image pair,
+       dot-grid calibration frame, and matching ``experiment.yaml``.
+   * - ``wake-experiment``
+     - Single-exposure wake project (5 samples, 1 Hz, ``Single folder`` layout)
+       with saved camera settings, synthetic wake image, and dot-grid
+       calibration frame.
+
+Print the path to the bundled samples in your active Python environment:
 
 .. code-block:: console
 
    python -c "from pathlib import Path; import opencapture; print(Path(opencapture.__file__).parent / 'samples')"
 
-Copy either folder into a writable directory on the capture host, start
-``opencapture serve --demo``, and open the copy using
-**Projects -> Load Project...**. You can also validate or simulate
-``jet-experiment/experiment.yaml`` directly from the CLI:
+Copy either folder into a writable directory outside ``~/.opencapture/``, start
+``opencapture serve --demo``, and load the copy through **Projects → Load
+Project...**. To validate or simulate ``jet-experiment/experiment.yaml`` from
+the CLI:
 
 .. code-block:: console
 
@@ -42,9 +47,7 @@ Laboratory experiment gallery
 
 .. note::
 
-   **Placeholder:** published laboratory case studies will be added here.
-   The card below reserves the gallery layout for future OpenCapture
-   experiments.
+   Published laboratory case studies are planned for this section.
 
 .. only:: html
 
@@ -52,16 +55,14 @@ Laboratory experiment gallery
       :gutter: 3
       :class-container: opencapture-tiles experiment-tiles
 
-      .. grid-item-card:: Experiment title -- placeholder
+      .. grid-item-card:: Experiment placeholder
          :img-top: ../_static/experiment-placeholder.svg
          :class-img-top: experiment-image
 
-         An experiment photograph and a brief summary of the flow measurement,
-         camera and laser hardware, and OpenCapture configuration will be
-         added here.
+         Flow configuration, camera and laser hardware, and OpenCapture setup
+         details will appear here.
 
          +++
-         Placeholder -- experiment details to come
+         Coming soon
 
-For step-by-step workspace instructions, see the
-:doc:`User Guide <../users_guide/index>`.
+For a step-by-step simulated walkthrough, see :doc:`../users_guide/quickstart`.

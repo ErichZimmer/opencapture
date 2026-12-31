@@ -497,7 +497,7 @@ function readFields(form) {
 
 export async function showProfiles(kind, library, project, commit, trigger) {
     const configs = {
-        'camera-profiles': ['Camera Profiles', 'cameraProfiles', cameraDetails, {adapter: 'genicam'}],
+        'camera-profiles': ['Camera Profiles', 'cameraProfiles', cameraDetails, {adapter: 'generic_genicam'}],
         'sync-profiles': ['Synchronizer Profiles', 'profiles', syncDetails, {
             adapter: 'opensync',
             outputChannels: 8,

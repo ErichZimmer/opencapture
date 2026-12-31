@@ -34,7 +34,7 @@ cameras:
     minGainDb: 0
     maxGainDb: 48
     sensorBinning: true
-    adapter: genicam
+    adapter: generic_genicam
     triggerInput: 1
     triggerTtlWidthUs: 100
     minExposureUs: 100

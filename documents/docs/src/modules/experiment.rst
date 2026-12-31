@@ -1,4 +1,4 @@
-Experiment Planning
+Experiment planning
 ===================
 
 Load, validate, and freeze Experiment YAML v2 files or saved workspace
