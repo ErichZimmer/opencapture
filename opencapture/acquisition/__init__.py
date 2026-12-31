@@ -3,7 +3,7 @@
 Acquisition
 ===========
 
-Finite PIV camera acquisition controller, device session protocols, and
+Finite PIV camera acquisition controller, device session interfaces, and
 hardware capture device backends.
 
 Package Exports
@@ -17,8 +17,8 @@ counts
 CameraStream - Abstract base class owning one camera's frames from arm through
 close
 
-CaptureDevices - Protocol for synchronizer and camera stream session
-ownership
+CaptureDevices - Abstract base class for synchronizer and camera stream
+session ownership
 
 Frame - Immutable captured frame array and optional sample/role metadata
 

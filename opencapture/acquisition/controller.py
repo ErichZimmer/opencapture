@@ -1,8 +1,8 @@
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Protocol
 
 from filelock import Timeout
 
@@ -31,9 +31,9 @@ __all__ = [
 ]
 
 
-class CaptureDevices(Protocol):
+class CaptureDevices(ABC):
     """
-    Own the synchronizer connection and open a stream for each assignment.
+    Abstract base class owning a synchronizer connection and camera streams.
 
     The device factory opens the requested selector and exposes command
     ``transcript``, camera ``diagnostics``, and ``camera_adapters``.
@@ -54,10 +54,12 @@ class CaptureDevices(Protocol):
         stream creation.
     """
 
-    transcript: list
-    diagnostics: dict
-    camera_adapters: dict
+    def __init__(self, transcript: list | None = None) -> None:
+        self.transcript = [] if transcript is None else transcript
+        self.diagnostics = {}
+        self.camera_adapters = {}
 
+    @abstractmethod
     def status(self) -> str:
         """
         Query and return the current synchronizer firmware state.
@@ -67,8 +69,9 @@ class CaptureDevices(Protocol):
         str
             Normalized synchronizer state (``'IDLE'`` or ``'RUNNING'``).
         """
-        ...
+        pass
 
+    @abstractmethod
     def program_until_stopped(
         self,
         plan: dict,
@@ -84,14 +87,16 @@ class CaptureDevices(Protocol):
         stop_requested : threading.Event or None, optional
             Cancellation event polled between programming steps.
         """
-        ...
+        pass
 
+    @abstractmethod
     def arm_sequence(self) -> None:
         """
         Arm the loaded timing sequence on the synchronizer.
         """
-        ...
+        pass
 
+    @abstractmethod
     def open_camera(self, camera: dict) -> CameraStream:
         """
         Create an unarmed ``CameraStream`` for one assigned camera.
@@ -106,14 +111,16 @@ class CaptureDevices(Protocol):
         CameraStream
             Unarmed stream bound to ``camera``.
         """
-        ...
+        pass
 
+    @abstractmethod
     def start(self) -> None:
         """
         Issue a software start command to the armed synchronizer.
         """
-        ...
+        pass
 
+    @abstractmethod
     def stop(self) -> str | None:
         """
         Issue a stop command and return any observed terminal status.
@@ -124,8 +131,9 @@ class CaptureDevices(Protocol):
             Confirmed terminal synchronizer state if immediately observed,
             or ``None`` when termination settles via ``status()``.
         """
-        ...
+        pass
 
+    @abstractmethod
     def close(self) -> str | None:
         """
         Release device connections; must be idempotent and safe to retry.
@@ -135,7 +143,7 @@ class CaptureDevices(Protocol):
         str or None
             Last observed quiescent synchronizer state, if available.
         """
-        ...
+        pass
 
 
 @dataclass(frozen=True)

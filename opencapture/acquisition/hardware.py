@@ -5,6 +5,7 @@ from ..adapters.camera import CameraStream
 from ..adapters.registry import AdapterRegistry, selected_camera
 from ..adapters.synchronizer import SynchronizerOpenError
 from ..validation import check_device_exposure
+from .controller import CaptureDevices
 
 
 __all__ = [
@@ -33,12 +34,12 @@ def _apply_idle_camera_settings(
         adapter.check_capture_timing(camera, mode, interframe_us)
 
 
-class HardwareDevices:
+class HardwareDevices(CaptureDevices):
     """
     Physical synchronizer connection and camera adapter session owner.
 
-    Implements the ``CaptureDevices`` protocol for finite physical runs by
-    managing the synchronizer connection and assigned camera adapters.
+    Implements ``CaptureDevices`` for finite physical runs by managing the
+    synchronizer connection and assigned camera adapters.
 
     Parameters
     ----------
@@ -75,10 +76,10 @@ class HardwareDevices:
         adapter_class: type,
         registry: AdapterRegistry | None = None,
     ) -> None:
+        super().__init__(transcript)
         self.registry = registry
         self.idle_camera = None
-        self.synchronizer = adapter_class(transcript=transcript)
-        self.transcript = self.synchronizer.transcript
+        self.synchronizer = adapter_class(transcript=self.transcript)
         try:
             self.synchronizer.connect(selector)
         except BaseException as error:
@@ -91,12 +92,10 @@ class HardwareDevices:
                     cleanup,
                 ) from cleanup
             raise
-        self.camera_adapters = {}
         self.cancel_preparation = None
         self.roles = ()
         self.capture_mode = None
         self.interframe_us = None
-        self.diagnostics = {}
         self.stop_status = None
         self.stopped = False
         self.closed = False

@@ -7,6 +7,7 @@ from time import monotonic
 import numpy as np
 from PIL import Image, ImageDraw
 
+from opencapture.acquisition.controller import CaptureDevices
 from opencapture.acquisition.sequence import finite_waveform
 from opencapture.adapters.camera import CameraStream, Frame, StreamEvent
 from opencapture.calibration.rig import camera_records, project_exposures
@@ -181,17 +182,15 @@ class FakeCamera(CameraStream):
         self.armed = False
 
 
-class FakeDevices:
+class FakeDevices(CaptureDevices):
     def __init__(
         self,
         selector: str,
         transcript: list | None = None,
         **_kwargs,
     ) -> None:
+        super().__init__(transcript)
         self.selector = selector
-        self.transcript = [] if transcript is None else transcript
-        self.diagnostics = {}
-        self.camera_adapters = {}
         self.state = 'IDLE'
         self.edges = 0
         self.illuminated = 0
