@@ -208,6 +208,14 @@ def scan_opensync() -> tuple[list[dict], list[str]]:
     return list(devices.values()), issues
 
 
+def format_us(microseconds: float) -> str:
+    rounded = round(microseconds, 3)
+    if rounded.is_integer():
+        return f'{int(rounded)}US'
+    text = f'{rounded:.3f}'.rstrip('0').rstrip('.')
+    return f'{text}US'
+
+
 def pulse_buffer(channel: int, edges) -> str:
     if len(edges) not in (2, 4):
         msg = 'OpenSync requires one or two pulses per enabled output.'
@@ -222,9 +230,9 @@ def pulse_buffer(channel: int, edges) -> str:
             raise ProjectError(msg)
 
         if rising > previous:
-            parts.extend(('OFF', f'{(rising - previous) * 1e6:.12g}US'))
+            parts.extend(('OFF', format_us((rising - previous) * 1e6)))
 
-        parts.extend(('ON', f'{(falling - rising) * 1e6:.12g}US'))
+        parts.extend(('ON', format_us((falling - rising) * 1e6)))
         previous = falling
 
     return ','.join(parts)
@@ -249,7 +257,7 @@ def pulse_settings(clock: dict, pulses: dict) -> list[tuple[str, object]]:
     period = clock['period'] * 1_000_000
     settings = [
         (':PULS0:DIV', clock['divider']),
-        (':PULS0:PER', f'{period:.12g}US'),
+        (':PULS0:PER', format_us(period)),
         (':PULS0:BCO', clock['bcounter']),
         (':PULS0:PCO', clock['pcounter']),
         (':PULS0:OCO', clock['ocounter']),

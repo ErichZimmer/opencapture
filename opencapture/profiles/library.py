@@ -101,7 +101,7 @@ class ProfileLibrary:
         object_fields(body, keys, keys)
 
         with self.lock:
-            manifest = self.state.manifest_for_update()
+            manifest = self.state.manifest()
             library = self._records(manifest)
             records = library[category]
 

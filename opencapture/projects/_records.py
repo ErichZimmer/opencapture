@@ -26,7 +26,6 @@ from .assignments import (
 
 __all__ = [
     'MAX_RECORD_BYTES',
-    'STATE_TEMP_PREFIX',
     'camera_files',
     'check_project_manifest',
     'contained_path',
@@ -43,7 +42,6 @@ __all__ = [
 ]
 
 MAX_RECORD_BYTES = 1024 * 1024
-STATE_TEMP_PREFIX = '.opencapture-temporary-'
 
 _FOLDER_ID_PATTERN = re.compile(r'[a-z0-9][a-z0-9-]{0,79}')
 _RESERVED_DOS_NAME = re.compile(r'(?:aux|con|nul|prn|com[1-9]|lpt[1-9])')
@@ -191,7 +189,7 @@ def write_bytes(
     *,
     staging_dir: Path | None = None,
 ) -> None:
-    prefix = STATE_TEMP_PREFIX if staging_dir is not None else '.write-'
+    prefix = '.write-'
 
     if staging_dir is not None and staging_dir != path.parent:
         try:

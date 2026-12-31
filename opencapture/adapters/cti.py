@@ -208,7 +208,7 @@ def install_cti(state, vendor: str, paths) -> Path:
             digests[f'{folder}/{path.name}'] = file_digest(target)
 
         with state.lock:
-            manifest = state.manifest_for_update()
+            manifest = state.manifest()
             state.verify()
             destination = state_path(state.root, folder)
             installed = {

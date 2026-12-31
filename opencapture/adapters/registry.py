@@ -398,7 +398,7 @@ class AdapterRegistry:
             adapter_code(path, contents)
 
         with self.state.lock:
-            manifest = self.state.manifest_for_update()
+            manifest = self.state.manifest()
             catalog = self._catalog(manifest)
 
             records = catalog['adapters']
@@ -476,7 +476,7 @@ class AdapterRegistry:
         adapter_module(identifier, path, source)
 
         with self.state.lock:
-            manifest = self.state.manifest_for_update()
+            manifest = self.state.manifest()
             adapters = manifest['adapters']
             destination = f'adapters/{identifier}.py'
             manifest['adapterRevision'] = (
