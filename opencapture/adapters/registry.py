@@ -379,14 +379,10 @@ class AdapterRegistry:
         self,
         identifier: str,
         name: str,
-        revision: int,
         source_path: str | Path | None = None,
     ) -> dict:
         if not ADAPTER_ID.fullmatch(identifier):
             raise ProjectError('Unknown adapter.', 404)
-        if type(revision) is not int or revision < 1:
-            msg = 'A valid adapter library revision is required.'
-            raise ProjectError(msg)
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             msg = 'Enter an adapter name of up to 120 characters.'
             raise ProjectError(msg)
@@ -404,12 +400,6 @@ class AdapterRegistry:
         with self.state.lock:
             manifest = self.state.manifest_for_update()
             catalog = self._catalog(manifest)
-            if revision != catalog['revision']:
-                msg = (
-                    'Another save changed the adapter library. '
-                    'Reopen Manage Adapters.'
-                )
-                raise ProjectError(msg, 409)
 
             records = catalog['adapters']
             previous = None
@@ -443,7 +433,7 @@ class AdapterRegistry:
             details = {item['id']: {'name': item['name']} for item in records}
             details[identifier] = {'name': name}
             manifest['adapterDetails'] = details
-            manifest['adapterRevision'] = revision + 1
+            manifest['adapterRevision'] = catalog['revision'] + 1
 
             self.state.replace(
                 manifest,

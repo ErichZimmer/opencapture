@@ -97,13 +97,8 @@ class ProfileLibrary:
         if kind is None or not _PROFILE_ID.fullmatch(identifier):
             raise ProjectError('Unknown profile.', 404)
 
-        keys = ('revision',) if delete else ('revision', 'profile')
+        keys = () if delete else ('profile',)
         object_fields(body, keys, keys)
-
-        revision = body['revision']
-        if type(revision) is not int or revision < 1:
-            msg = 'A valid profile library revision is required.'
-            raise ProjectError(msg)
 
         with self.lock:
             manifest = self.state.manifest_for_update()
@@ -136,13 +131,6 @@ class ProfileLibrary:
 
             if updated == previous:
                 return _library_record(library)
-
-            if revision != library['revision']:
-                msg = (
-                    'Another save changed the profile library. '
-                    'Reopen Profiles to load the latest version.'
-                )
-                raise ProjectError(msg, 409)
 
             if updated is not None:
                 target_name = updated.name.casefold()

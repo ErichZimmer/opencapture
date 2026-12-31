@@ -1,5 +1,4 @@
 import {request} from '../api.js';
-import {applyAutoscaleParam} from '../preferences.js';
 import {button, element} from './controls.js';
 import {createDialog, showError} from './dialog.js';
 
@@ -59,13 +58,15 @@ export async function showPiv(trigger) {
     }
 }
 
-export function bindCapture(element, primary, saveAcquisition, refreshSavedImages) {
+export function bindCapture(
+    element,
+    primary,
+    saveAcquisition,
+    refreshSavedImages,
+    onStateChange
+) {
     const panel = element.querySelector('#capture-progress');
-    const repairs = document.createElement('div');
-    panel.after(repairs);
     const state = element.querySelector('#capture-state');
-    const folder = element.querySelector('#capture-folder');
-    const image = element.querySelector('#capture-image');
     const stop = element.querySelector('#capture-stop');
     let project;
     let active;
@@ -78,93 +79,29 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
             stopError = '';
         }
 
-        panel.hidden = !run;
         active = run;
-        const running = run && run.state !== 'Finalized';
-        const needsCleanup = run?.cleanup_required || run?.report_pending;
+        const running = Boolean(run && run.state !== 'Finalized');
         const draining = running && (run.stop_requested || run.state === 'Draining');
         const stopping = requestingStop || draining;
 
-        stop.hidden = !running && !needsCleanup;
+        panel.hidden = !running;
+        stop.hidden = !running;
         stop.disabled = Boolean(stopping);
-        stop.textContent = needsCleanup ? 'Retry cleanup' : 'Stop Capture';
-        if (stopping) {
-            stop.textContent = 'Stopping…';
-        }
+        stop.textContent = stopping ? 'Stopping…' : 'Stop Capture';
 
         primary.textContent = stop.hidden ? 'Start Capture' : stop.textContent;
         primary.title = stop.hidden
             ? 'Save project settings and start a finite capture with Save TIFFs selected'
             : stop.textContent;
         primary.disabled = stop.hidden ? false : stop.disabled;
-        if (!run) {
+        onStateChange?.(running);
+        if (!running) {
+            state.textContent = '';
             return;
         }
 
         state.textContent = [stopping && 'Stopping', progressText(run), stopError]
             .filter(Boolean).join(' · ');
-        folder.textContent = run.output_directory ?? '';
-        image.hidden = !run.image_folder;
-        if (run.image_folder) {
-            const path = '/api/projects/' + encodeURIComponent(project.id) + '/file';
-            const target = applyAutoscaleParam(
-                new URL(path + '?view=1&folder=' + encodeURIComponent(run.image_folder), location.origin)
-            );
-            image.href = target.pathname + target.search;
-        }
-    }
-
-    function drawRepairs(current, path) {
-        repairs.replaceChildren();
-
-        function addRetry(label, url, title) {
-            const retry = button(
-                label,
-                async function retryCleanup() {
-                    retry.disabled = true;
-                    try {
-                        await request(url, 'POST', {});
-                        await restore();
-                    } catch (error) {
-                        retry.disabled = false;
-                        await showError(title, error, retry);
-                    }
-                }
-            );
-            repairs.append(retry);
-        }
-
-        if (current.apply_cleanup_required) {
-            addRetry(
-                'Retry synchronizer cleanup',
-                path + '/apply/cleanup',
-                'Synchronizer cleanup remains pending'
-            );
-        }
-
-        for (const report of current.pending_reports ?? []) {
-            addRetry(
-                'Retry cleanup · ' + report.output_directory,
-                path + '/' + report.run_id + '/stop',
-                'Run report cleanup failed'
-            );
-        }
-    }
-
-    async function resolveSubmission(path, token, current) {
-        const url = path + '/' + token;
-        try {
-            return await request(url);
-        } catch (error) {
-            const competing = current && (current.state !== 'Finalized' || current.cleanup_required);
-            if (error.status !== 404 || !competing) {
-                throw error;
-            }
-
-            // Cancel the missing submission before adopting the other
-            // run. A delayed Start POST must observe this cancellation.
-            return await request(url + '/stop', 'POST', {});
-        }
     }
 
     async function restore() {
@@ -179,35 +116,16 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
                 return;
             }
 
-            drawRepairs(latest, path);
             let run = latest.run;
             if (token && run?.run_id !== token) {
-                run = await resolveSubmission(path, token, latest.run);
-                if (run?.run_id !== token) {
-                    throw new Error('The capture host did not confirm the run ID.');
+                run = await request(path + '/' + token);
+                if (version !== generation) {
+                    return;
                 }
             }
 
-            if (version !== generation) {
-                return;
-            }
-
-            if (token && run.state === 'Finalized') {
+            if (token && run?.state === 'Finalized') {
                 sessionStorage.removeItem(path);
-                if (latest.run?.run_id !== token && run.samples !== undefined) {
-                    const current = await request(path + '/current');
-                    if (version !== generation) {
-                        return;
-                    }
-
-                    drawRepairs(current, path);
-                    run = current.run ?? run;
-                } else if (
-                    latest.run
-                    && (latest.run.state !== 'Finalized' || latest.run.cleanup_required)
-                ) {
-                    run = latest.run;
-                }
                 void refreshSavedImages();
             }
 
@@ -220,13 +138,13 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
             }
         } catch (error) {
             if (version === generation) {
-                panel.hidden = false;
                 const awaiting = token && error.status === 404;
                 if (active) {
                     draw(active);
                 }
 
-                if (!awaiting) {
+                if (!awaiting && (token || (active && active.state !== 'Finalized'))) {
+                    panel.hidden = false;
                     state.textContent = [active && state.textContent, error.message]
                         .filter(Boolean).join(' · ');
                 }
@@ -344,7 +262,6 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         select: function selectProject(next) {
             generation++;
             project = next;
-            repairs.replaceChildren();
             if (!next) {
                 clearTimeout(timer);
                 draw(null);
@@ -370,10 +287,7 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
                 const run = await request(
                     capturePath(next) + '/' + token,
                     'POST',
-                    {
-                        revision: next.revision,
-                        start: startMode
-                    }
+                    {start: startMode}
                 );
                 if (run?.run_id !== token) {
                     throw new Error('The capture host did not confirm the run ID.');
@@ -397,10 +311,7 @@ export async function showApply(project, start, trigger) {
     const result = await request(
         capturePath(project) + '/apply',
         'POST',
-        {
-            revision: project.revision,
-            start
-        }
+        {start}
     );
     const title = result.ready ? 'Synchronizer settings' : 'Project saved. Send failed.';
     const dialog = await createDialog(title, 'message', trigger);
@@ -433,19 +344,6 @@ export async function showApply(project, start, trigger) {
     }
 
     const close = button('Close', dialog.close);
-    if (result.cleanup_required) {
-        const retry = button('Retry cleanup', async function retryApplyCleanup() {
-            retry.disabled = true;
-            try {
-                await request(capturePath(project) + '/apply/cleanup', 'POST', {});
-                await dialog.close();
-            } catch (error) {
-                retry.disabled = false;
-                await showError('Synchronizer cleanup remains pending', error, retry);
-            }
-        });
-        dialog.footer.append(retry);
-    }
     dialog.footer.append(close);
     await dialog.show(close);
     return result.ready;

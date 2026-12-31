@@ -17,7 +17,6 @@ __all__ = [
 
 _MAX_CANCELLED_TOKENS = 256
 _PICKER_TIMEOUT_SECONDS = 600
-_SW_SHOWNORMAL = 1
 
 
 @dataclass(slots=True)
@@ -45,17 +44,10 @@ class DesktopPicker:
     @staticmethod
     def _launch_picker(initial, output, title, *, select_file=False):
         executable = Path(sys.executable)
-        startup = None
-
         if os.name == 'nt':
             gui_python = Path(sys.base_prefix) / 'pythonw.exe'
             if gui_python.is_file():
                 executable = gui_python
-
-            startup = subprocess.STARTUPINFO()
-            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            # Show the dialog even when Flask runs with a hidden console.
-            startup.wShowWindow = _SW_SHOWNORMAL
 
         script = Path(__file__).with_name('native_directory.py').resolve()
         command = [
@@ -73,7 +65,6 @@ class DesktopPicker:
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.DEVNULL,
-            startupinfo=startup,
         )
 
     def start(self, initial, token: str, purpose: str = 'parent') -> str:

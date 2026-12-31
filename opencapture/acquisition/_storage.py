@@ -23,7 +23,6 @@ class _RunStorage:
 
         self.dataset = None
         self.dataset_closed = False
-        self.report_pending = False
         self.first_image = None
 
     def prepare(self, image_layout):

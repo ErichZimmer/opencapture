@@ -1,15 +1,12 @@
 import argparse
 import json
 import os
-import signal
 import subprocess
 import sys
 from collections.abc import Sequence
 from functools import partial
 from importlib import import_module
 from pathlib import Path
-from threading import current_thread, main_thread
-from time import sleep
 from uuid import uuid4
 
 from filelock import Timeout
@@ -194,11 +191,6 @@ def _run(parser, args):
             print('Interrupted before capture started.', file=sys.stderr)
             return 1
 
-    if snapshot.cleanup_required or snapshot.report_pending:
-        snapshot = _finish_cleanup(controller, snapshot)
-
-    ready = not (snapshot.cleanup_required or snapshot.report_pending)
-
     print(
         f'Finalized {snapshot.outcome} '
         f'{snapshot.completed_samples}/{snapshot.samples}'
@@ -213,53 +205,7 @@ def _run(parser, args):
     for fault in snapshot.faults:
         print(fault, file=sys.stderr)
 
-    if snapshot.cleanup_required:
-        print(
-            f'Last observed device status: {snapshot.device_status}',
-            file=sys.stderr,
-        )
-
-    return 0 if snapshot.outcome == 'success' and ready else 1
-
-
-def _finish_cleanup(controller, snapshot):
-    # The stop intent has already been handled. Keep the owning process alive
-    # through retries, including while a disconnected Pico returns.
-    interrupt = None
-    if current_thread() is main_thread():
-        interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
-
-    try:
-        while True:
-            try:
-                controller.retry_cleanup(snapshot.run_id)
-            except ProjectError as error:
-                print(
-                    f'Cleanup pending for {snapshot.run_id}: {error}',
-                    file=sys.stderr,
-                )
-
-            snapshot = controller.snapshot(snapshot.run_id)
-            if not (snapshot.cleanup_required or snapshot.report_pending):
-                return snapshot
-
-            if not snapshot.cleanup_required:
-                print(
-                    'Final report publication remains pending.',
-                    file=sys.stderr,
-                )
-                return snapshot
-
-            print(
-                'Host reserved. Restore the device or storage connection. '
-                'Cleanup will retry in two seconds.',
-                file=sys.stderr,
-                flush=True,
-            )
-            sleep(2)
-    finally:
-        if interrupt is not None:
-            signal.signal(signal.SIGINT, interrupt)
+    return 0 if snapshot.outcome == 'success' else 1
 
 
 def _devices():

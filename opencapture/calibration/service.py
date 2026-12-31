@@ -140,7 +140,6 @@ class CalibrationService:
             self.workspace = workspace
             self.owner = (project_id, token)
             self.state = 'idle'
-            self.ready = False
             self.error = None
             self.error_id = 0
             self.last_trigger = None
@@ -163,20 +162,11 @@ class CalibrationService:
 
             try:
                 self.rig.open()
-                self.ready = True
             except Exception:
                 try:
                     self.rig.close()
-                except Exception as cleanup_error:
-                    self.state = 'fault'
-                    self._report(cleanup_error)
-                    self._watch(self.owner)
-                    msg = (
-                        'Opening failed and cleanup requires another Exit '
-                        f'attempt: {cleanup_error}'
-                    )
-                    raise ProjectError(msg, 503) from cleanup_error
-                self._release()
+                finally:
+                    self._release()
                 raise
 
             self._watch(self.owner)
@@ -202,12 +192,6 @@ class CalibrationService:
         self.heartbeat = monotonic()
 
     def snapshot(self) -> dict:
-        if not self.ready:
-            msg = (
-                'Opening the cameras failed. Choose Exit to retry cleanup.'
-            )
-            raise ProjectError(msg, 503)
-
         sync_ready = self.sync_assigned and self.rig.sync_available
         groups = [group for group, _ in reversed(self.pending.values())]
         return {
@@ -345,11 +329,14 @@ class CalibrationService:
         self.owner = None
 
     def _close(self):
-        if self.ready and self.state in ('timed', 'triggered'):
-            self._finish()
-
-        self.rig.close()
-        self._release()
+        try:
+            if self.state in ('timed', 'triggered'):
+                self._finish()
+        finally:
+            try:
+                self.rig.close()
+            finally:
+                self._release()
 
     def _finish(self):
         try:
@@ -374,12 +361,6 @@ class CalibrationService:
                 return {'state': 'closed'}
 
             self._check(project_id, token)
-            if not self.ready and action != 'close':
-                msg = (
-                    'Exit the incomplete camera session before starting '
-                    'another.'
-                )
-                raise ProjectError(msg, 409)
 
             if action in ('close', 'stop'):
                 object_fields(data, ())
@@ -503,14 +484,11 @@ class CalibrationService:
         self.rig.close()
         try:
             rig.open()
-        except Exception as error:
+        except Exception:
             try:
                 rig.close()
-            except Exception as cleanup:
-                self.rig = rig
-                self.ready = False
-                msg = f'{error}. Camera cleanup failed: {cleanup}'
-                raise ProjectError(msg, 503) from cleanup
+            except Exception:
+                pass
             raise
 
         self.rig = rig
@@ -583,7 +561,7 @@ class CalibrationService:
     def preview(self, project_id: str, token: str, slot: str):
         with self.guard:
             self._check(project_id, token)
-            if not self.ready or self.state != 'idle':
+            if self.state != 'idle':
                 raise ProjectError('Stop acquisition before previewing.', 409)
 
             device = self._device_for(slot)

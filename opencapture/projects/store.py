@@ -589,14 +589,10 @@ class ProjectStore:
         )
 
     @contextmanager
-    def capture_project(self, identifier: str, revision: int):
+    def capture_project(self, identifier: str):
         with self.lock:
             folder = self._folder(identifier)
-            project, _ = self._project_data(identifier, folder)
-
-            if type(revision) is not int or revision != project['revision']:
-                msg = 'Project changed. Reload before starting capture.'
-                raise ProjectError(msg, 409)
+            self._project_data(identifier, folder)
 
             safe_child(folder, 'images').mkdir(exist_ok=True)
             yield folder
@@ -752,18 +748,11 @@ class ProjectStore:
         if section not in _UPDATE_SECTIONS:
             raise ProjectError('Unknown project operation.', 404)
 
-        fields = ('revision', section, 'profileRevision')
+        fields = (section,)
         if section in ('cameras', 'synchronizer'):
             fields += ('selectedIdentities',)
 
-        required = (
-            ('revision', section, 'profileRevision')
-            if section in _PROFILE_SECTIONS
-            else ('revision', section)
-        )
-        object_fields(body, fields, required)
-        if type(body['revision']) is not int or body['revision'] < 1:
-            raise ProjectError('A valid project revision is required.')
+        object_fields(body, fields, (section,))
 
         # The selected directory can also be opened by an instance with a
         # different capture root.
@@ -781,22 +770,6 @@ class ProjectStore:
                 inventory=inventory,
             )
             project = workspace['project']
-            if body['revision'] != project['revision']:
-                msg = (
-                    'Another save changed this project. '
-                    'Reopen it to load the latest revision.'
-                )
-                raise ProjectError(msg, 409)
-
-            if section in _PROFILE_SECTIONS:
-                current = workspace['profileRevision']
-                revision = body['profileRevision']
-                if type(revision) is not int or revision != current:
-                    msg = (
-                        'The profile library changed. '
-                        'Reopen the window to load the latest profiles.'
-                    )
-                    raise ProjectError(msg, 409)
 
             before = workspace['cameraFiles']
             after = before.copy()
@@ -884,18 +857,11 @@ class ProjectStore:
         new_selections,
     ):
         inventory = self._discover_inventory(refresh=True)
-        fresh, fresh_ids = self._records(
+        _, fresh_ids = self._records(
             identifier,
             folder,
             inventory=inventory,
         )
-
-        if fresh['profileRevision'] != workspace['profileRevision']:
-            msg = (
-                'The profile library changed during discovery. '
-                'Reopen the assignment.'
-            )
-            raise ProjectError(msg, 409)
 
         ids[category] = fresh_ids[category]
         for key in new_selections:

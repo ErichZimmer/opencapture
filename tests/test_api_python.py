@@ -903,8 +903,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                 self.assertFalse(final.uses_project)
                 self.assertEqual(final.completed_samples, 3)
                 self.assertEqual(final.samples, 3)
-                self.assertFalse(final.cleanup_required)
-                self.assertFalse(final.report_pending)
                 self.assertTrue(final.terminal_confirmed)
                 self.assertEqual(final.faults, ())
                 self.assertEqual(final.buffered_frames, 0)
@@ -1083,8 +1081,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
             cameras=(counts,),
             faults=(),
             terminal_confirmed=True,
-            cleanup_required=False,
-            report_pending=False,
             first_image=None,
             buffered_frames=0,
             discarded_frames=0,
@@ -1131,12 +1127,11 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             state.verify()
         self.assertEqual(mismatch.exception.status, 409)
 
-    def test_profile_library_crud_and_revision_conflict(self) -> None:
+    def test_profile_library_crud(self) -> None:
         state = UserState(self.tmp / 'state')
         library = ProfileLibrary(state=state)
         initial = library.read()
 
-        self.assertGreaterEqual(initial['revision'], 1)
         self.assertTrue(initial['cameraProfiles'])
         self.assertTrue(initial['profiles'])
         self.assertTrue(initial['laserProfiles'])
@@ -1154,32 +1149,16 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         created = library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {'revision': initial['revision'], 'profile': payload},
+            {'profile': payload},
         )
-        self.assertEqual(created['revision'], initial['revision'] + 1)
         created_ids = {row['id'] for row in created['laserProfiles']}
         self.assertIn('laser-lab-diode', created_ids)
 
-        with self.assertRaises(ProjectError) as conflict:
-            library.change(
-                'laserProfiles',
-                'laser-lab-diode',
-                {
-                    'revision': initial['revision'],
-                    'profile': {**payload, 'name': 'Stale Update'},
-                },
-            )
-        self.assertEqual(conflict.exception.status, 409)
-
-        updated = library.change(
+        library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {
-                'revision': created['revision'],
-                'profile': {**payload, 'name': 'Lab Diode 532 Rev B'},
-            },
+            {'profile': {**payload, 'name': 'Lab Diode 532 Rev B'}},
         )
-        self.assertEqual(updated['revision'], created['revision'] + 1)
         updated_record = next(
             row
             for row in library.read()['laserProfiles']
@@ -1187,13 +1166,12 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         )
         self.assertEqual(updated_record['name'], 'Lab Diode 532 Rev B')
 
-        deleted = library.change(
+        library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {'revision': updated['revision']},
+            {},
             delete=True,
         )
-        self.assertEqual(deleted['revision'], updated['revision'] + 1)
         remaining_ids = {row['id'] for row in library.read()['laserProfiles']}
         self.assertNotIn('laser-lab-diode', remaining_ids)
         self.assertGreaterEqual(state.verify(), 7)
@@ -1202,7 +1180,7 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             Path(os.environ['OPENCAPTURE_PROFILE_ROOT']),
             adapters=AdapterRegistry(state),
         )
-        self.assertGreaterEqual(standalone.read()['revision'], 1)
+        self.assertTrue(standalone.read()['cameraProfiles'])
 
     def test_adapter_registry_starter_and_custom_contracts(self) -> None:
         state = UserState(self.tmp / 'state')

@@ -4,9 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from ..adapters.camera import CameraAdapter, CameraStream, Frame, StreamEvent
-from ..adapters.synchronizer import SynchronizerOpenError
 from ..host import start_device_operation
-from ..validation import ProjectError
 from ._waveform import finite_waveform
 from .camera import ResolvedCamera
 
@@ -118,9 +116,6 @@ class _RunExecution:
 
         self.devices = None
         self.opening = None
-        self.unclosed_devices = []
-        self.close_futures = {}
-        self.drain_deferred = False
         self.source_quiet = False
 
         self.apply_log = []
@@ -135,18 +130,6 @@ class _RunExecution:
         self.requires_complete_sequence = False
         self.software_start_sent = False
         self.terminal_drain_deadline = None
-
-    @property
-    def devices_closed(self):
-        return not (
-            self.opening or self.unclosed_devices or self.drain_deferred
-        )
-
-    def has_pending_camera_ops(self):
-        return any(
-            camera.arming or camera.cutoff or camera.reading
-            for camera in self.run.cameras
-        )
 
     def open_devices(self):
         run = self.run
@@ -276,132 +259,58 @@ class _RunExecution:
             self.devices.start()
             self.software_start_sent = True
 
-    def close_devices(self, devices):
-        owned = [device for device in devices if device is not None]
-        self.unclosed_devices = []
+    def close_capture_devices(self):
+        if self.opening is not None:
+            done, _ = wait(
+                [self.opening],
+                timeout=self.run.controller.drain_timeout,
+            )
+            if done:
+                opening, self.opening = self.opening, None
+                try:
+                    self.devices = opening.result()
+                except Exception as error:
+                    self.run.fault(f'Synchronizer connection failed: {error}')
+
+        owned = [
+            camera
+            for camera in self.run.cameras
+            if camera.stream is not None or camera.adapter is not None
+        ]
+        if self.devices is not None:
+            owned.append(self.devices)
 
         if not owned:
-            return []
+            return
 
-        # Keep each in-flight close across retries. A stalled settings
-        # restore must not prevent the synchronizer or other cameras closing.
-        for device in owned:
-            if id(device) in self.close_futures:
-                continue
-
-            self.close_futures[id(device)] = start_device_operation(
-                device.close,
-                'capture-device-cleanup',
+        futures = [
+            (
+                device,
+                start_device_operation(
+                    device.close,
+                    'capture-device-cleanup',
+                ),
             )
-
+            for device in owned
+        ]
         wait(
-            self.close_futures.values(),
+            [future for _, future in futures],
             timeout=self.run.controller.drain_timeout,
         )
-        errors = []
 
-        for device in owned:
-            future = self.close_futures[id(device)]
+        for device, future in futures:
             if not future.done():
-                self.unclosed_devices.append(device)
                 name = getattr(device, 'slot', 'synchronizer')
-                errors.append(f'Device cleanup still pending for {name}.')
-                
+                self.run.fault(f'Device cleanup timed out for {name}.')
                 continue
 
-            del self.close_futures[id(device)]
             try:
                 status = future.result()
                 if device is self.devices and status == 'IDLE':
                     self.status = status
                     self.terminal = True
             except Exception as error:
-                self.unclosed_devices.append(device)
-                errors.append(f'Device cleanup failed: {error}')
-
-        return errors
-
-    def close_capture_devices(self):
-        cameras = [
-            camera
-            for camera in self.run.cameras
-            if camera.stream is not None or camera.adapter is not None
-        ]
-
-        errors = self.close_devices([*cameras, self.devices])
-        for message in errors:
-            self.run.fault(message)
-
-        return errors
-
-    def close_drained_cameras(self):
-        drained = [
-            camera
-            for camera in self.run.cameras
-            if camera.drained
-            and not camera.arming
-            and (camera.stream is not None or camera.adapter is not None)
-        ]
-        
-        for error in self.close_devices(drained):
-            self.run.fault(error)
-
-    def wait_pending_camera_ops(self):
-        run = self.run
-        timeout = run.controller.drain_timeout
-
-        for camera in run.cameras:
-            if camera.reading is not None:
-                done, _ = wait([camera.reading], timeout=timeout)
-                if not done:
-                    msg = f'Camera read still pending for {camera.slot}.'
-                    raise ProjectError(msg, 409)
-
-            if camera.cutoff is not None:
-                done, _ = wait([camera.cutoff], timeout=timeout)
-                if not done:
-                    msg = (
-                        f'Camera trigger cutoff still pending for '
-                        f'{camera.slot}.'
-                    )
-                    raise ProjectError(msg, 409)
-
-            if camera.arming is None:
-                continue
-            done, _ = wait([camera.arming], timeout=timeout)
-            if not done:
-                msg = f'Camera setup still pending for {camera.slot}.'
-                raise ProjectError(msg, 409)
-
-            try:
-                camera.arming.result()
-            except Exception as error:
-                run.fault(f'{camera.slot} arm failed: {error}')
-            camera.arming = None
-
-    def wait_pending_synchronizer_open(self):
-        if self.opening is None:
-            return False
-
-        run = self.run
-        done, _ = wait([self.opening], timeout=run.controller.drain_timeout)
-        if not done:
-            msg = 'Synchronizer connection is still pending.'
-            raise ProjectError(msg, 409)
-
-        opening, self.opening = self.opening, None
-        try:
-            self.devices = opening.result()
-        except Exception as error:
-            if isinstance(error, SynchronizerOpenError):
-                self.unclosed_devices.append(error.adapter)
-            run.fault(f'Synchronizer connection failed: {error}')
-            run.outcome = 'failure'
-        else:
-            self.unclosed_devices.append(self.devices)
-            self.apply_log = self.devices.transcript
-
-        return True
+                self.run.fault(f'Device cleanup failed: {error}')
 
     def observe(self):
         status = self.devices.status()
@@ -771,10 +680,8 @@ class _RunExecution:
         if recovering:
             run.match_through = run.matched
 
-        if not self.drain_deferred:
-            self.source_quiet = self.terminal
+        self.source_quiet = self.terminal
 
-        deferred = 0
         while not self.terminal or not all(
             camera.drained for camera in run.cameras
         ):
@@ -788,13 +695,6 @@ class _RunExecution:
             now = time.monotonic()
 
             unread = [camera for camera in run.cameras if not camera.drained]
-            deferred = sum(
-                camera.arming is not None
-                or (camera.reading is not None and now >= deadline)
-                or (camera.cutoff is not None and now >= deadline)
-                for camera in unread
-            )
-
             if now > deadline and (unread or not self.terminal):
                 for camera in unread:
                     if camera.reading is not None:
@@ -821,18 +721,9 @@ class _RunExecution:
                 recovering = True
                 deadline = now + controller.drain_timeout
 
-            if self.terminal and len(unread) == deferred:
-                break
-
             self.finish_poll(received)
 
         run.update_matched()
-        self.drain_deferred = deferred > 0 or any(
-            camera.cutoff_started
-            and camera.cutoff_failed_at is None
-            and not camera.drained
-            for camera in run.cameras
-        )
 
     def monitor(self):
         run = self.run

@@ -5,13 +5,8 @@ import {chooseAdapterFile, releasePicker} from './folders.js';
 
 const libraryPath = '/api/adapters/library';
 const adapterMenu = document.querySelector('#menu-adapters');
-let menuRevision = 0;
 
 function displayAdapterCommands(library) {
-    if (library.revision <= menuRevision) {
-        return;
-    }
-
     const focusedId = document.activeElement?.dataset.adapterId;
     let focus;
 
@@ -31,7 +26,6 @@ function displayAdapterCommands(library) {
         }
     }
 
-    menuRevision = library.revision;
     focus?.focus({preventScroll: true});
 }
 
@@ -196,7 +190,6 @@ export async function showAdapterLibrary(trigger, selectedId) {
             'PUT',
             {
                 name: name.value.trim(),
-                revision: library.revision,
                 fileSelection: source?.id
             }
         );

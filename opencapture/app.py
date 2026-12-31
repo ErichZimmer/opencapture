@@ -307,7 +307,7 @@ class _WorkspaceAPI:
 
     def save_managed_adapter(self, identifier):
         body = project_payload()
-        required = ('name', 'revision')
+        required = ('name',)
         object_fields(body, (*required, 'fileSelection'), required)
 
         token = body.get('fileSelection')
@@ -317,7 +317,6 @@ class _WorkspaceAPI:
         result = self.registry.save(
             identifier,
             body['name'],
-            body['revision'],
             source,
         )
 

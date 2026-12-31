@@ -311,14 +311,6 @@ export function mountWorkspace(element, actions) {
     const autoscaleOption = nav.querySelector('[data-command="autoscale-images"]');
     const continueOnFault = nav.querySelector('[data-command="continue-on-frame-fault"]');
     const keepIncomplete = nav.querySelector('[data-command="keep-incomplete-capture"]');
-    const capture = bindCapture(
-        element,
-        primary,
-        saveAcquisition,
-        function refreshSavedImages() {
-            return folders?.images();
-        }
-    );
     const status = element.querySelector('#workspace-status');
     const panelToggle = element.querySelector('.ws-project-toggle');
 
@@ -326,9 +318,43 @@ export function mountWorkspace(element, actions) {
     let acquisitionProject;
     let acquisitionEdited = false;
     let savingAcquisition = false;
+    let captureRunning = false;
     let folders;
     let imageRequest = 0;
     let showFilename = false;
+
+    function defaultWorkspaceStatus() {
+        if (!snapshot) {
+            return 'No project open';
+        }
+        if (captureRunning) {
+            return 'Online - Running';
+        }
+        return acquisitionEdited ? 'Unsaved acquisition settings' : 'Online - Idle';
+    }
+
+    function handleCaptureState(running) {
+        const wasRunning = captureRunning;
+        captureRunning = running;
+        if (!snapshot) {
+            return;
+        }
+        if (running) {
+            status.textContent = 'Online - Running';
+        } else if (wasRunning || status.textContent === 'Online - Running') {
+            status.textContent = defaultWorkspaceStatus();
+        }
+    }
+
+    const capture = bindCapture(
+        element,
+        primary,
+        saveAcquisition,
+        function refreshSavedImages() {
+            return folders?.images();
+        },
+        handleCaptureState
+    );
 
     function resetImage() {
         imageRequest++;
@@ -728,7 +754,6 @@ export function mountWorkspace(element, actions) {
             syncCaptureControls();
         }
 
-        // Keep the original revision when another session changes the settings under a local draft.
         if (restore || !acquisitionChanged) {
             acquisitionProject = next.project;
         }
@@ -744,7 +769,7 @@ export function mountWorkspace(element, actions) {
 
         renderDevices(devices, next.project.cameras, next.opensync.cameraDevices, synchronizer);
 
-        status.textContent = acquisitionEdited ? 'Unsaved acquisition settings' : 'Ready';
+        status.textContent = defaultWorkspaceStatus();
         status.parentElement.classList.add('is-loaded');
     };
 }
