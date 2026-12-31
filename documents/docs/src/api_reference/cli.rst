@@ -15,7 +15,7 @@ Starts the local Flask workspace server on loopback ``127.0.0.1``.
 
 .. code-block:: console
 
-   opencapture serve [--projects DIRECTORY] [--demo] [--port PORT]
+   opencapture serve [--projects DIRECTORY] [--port PORT]
                      [--calibration-hardware WIRING.json |
                       --calibration-adapters MODULE:FACTORY |
                       --install-adapter ID FILE.py |
@@ -30,8 +30,6 @@ Starts the local Flask workspace server on loopback ``127.0.0.1``.
    * - ``--projects DIRECTORY``
      - Capture-host parent directory for project folders. Overrides
        ``OPENCAPTURE_PROJECT_ROOT``.
-   * - ``--demo``
-     - Use deterministic simulated cameras and synchronizer fixtures.
    * - ``--port PORT``
      - Loopback HTTP port (default ``5000``).
    * - ``--calibration-hardware WIRING.json``
@@ -62,14 +60,12 @@ as JSON without creating output files or contacting hardware.
 ^^^^^^^^^^^^^^^^^^^
 
 Validates an Experiment YAML v2 file and runs a finite capture on physical
-hardware or simulated fixtures.
+hardware.
 
 .. code-block:: console
 
-   opencapture run experiment.yaml [--simulate] --projects DIRECTORY
+   opencapture run experiment.yaml --projects DIRECTORY
 
-* Pass ``--simulate`` to run against deterministic simulated devices and write
-  a complete dataset.
 * Press ``Ctrl+C`` to request a controlled stop and drain buffered frames.
 
 ``opencapture devices``

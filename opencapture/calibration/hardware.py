@@ -151,8 +151,10 @@ def assigned_wiring(config: dict, assignments: dict) -> dict:
         serial = camera['serial']
         keys = (device, serial)
         key = next((item for item in keys if item in config['cameras']), None)
+        
         if key is None:
             continue
+        
         if key in used:
             msg = (
                 f'Serial {serial} identifies multiple cameras. '
@@ -189,6 +191,7 @@ def hardware_rig_factory(
             registry,
             assignments,
         )
+        
         return HardwareCaptureRig(workspace, cameras, synchronizer)
 
     return create_rig

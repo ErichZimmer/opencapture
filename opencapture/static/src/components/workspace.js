@@ -684,7 +684,6 @@ export function mountWorkspace(element, actions) {
         form.inert = !next;
         continueOnFault.disabled = !next || savingAcquisition;
         keepIncomplete.disabled = !next || savingAcquisition;
-        element.querySelector('.ws-sample-label').hidden = !next?.demo;
 
         if (!next) {
             capture.select(null);

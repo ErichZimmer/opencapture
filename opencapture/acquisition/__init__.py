@@ -4,7 +4,7 @@ Acquisition
 ===========
 
 Finite PIV camera acquisition controller, device session protocols, and
-hardware or simulated capture device backends.
+hardware capture device backends.
 
 Package Exports
 ===============
@@ -32,12 +32,15 @@ and ``CaptureDevices``
 
 hardware - ``HardwareDevices`` physical synchronizer and camera session
 owner
-
-simulated - ``SimulatedDevices`` deterministic simulated device session
-owner
 """
 
 from ..adapters.camera import CameraStream, Frame, StreamEvent
+from .controller import (
+    AcquisitionController,
+    CameraCounts,
+    CaptureDevices,
+    RunSnapshot,
+)
 
 
 __all__ = [
@@ -49,14 +52,3 @@ __all__ = [
     'RunSnapshot',
     'StreamEvent',
 ]
-
-
-def __getattr__(name: str):
-    # Experiment planning imports acquisition.camera before the dataset
-    # writer can import the experiment's path helpers.
-    if name not in __all__:
-        raise AttributeError(name)
-
-    from . import controller
-
-    return getattr(controller, name)

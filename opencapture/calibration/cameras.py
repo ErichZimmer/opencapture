@@ -136,8 +136,10 @@ class CalibrationCameras:
         if event is StreamEvent.DISCONNECTED:
             msg = f'Camera {stream.serial} disconnected.'
             raise RuntimeError(msg)
+        
         if event is not None:
             label = event.value.replace('_', ' ')
+
             msg = f'{stream.slot} reported {label}.'
             raise SynchronizationLost(msg)
 
@@ -155,6 +157,7 @@ class CalibrationCameras:
             if not self.finishing:
                 msg = f'{stream.slot} stopped grabbing.'
                 raise RuntimeError(msg)
+            
             self.drained.add(device)
             return
 
@@ -194,6 +197,7 @@ class CalibrationCameras:
             identity = f'{self.epoch}/{self.expected}'
             self.expected += 1
             self.deadline = None
+
             return identity, frames
 
         if self.pending and self.drained:
@@ -266,7 +270,9 @@ class CalibrationCameras:
                 if expired:
                     msg = 'Timed out draining the calibration cameras.'
                     raise SynchronizationLost(msg)
-                sleep(0.002)
+
+                polling_tim_s = 0.002
+                sleep(polling_tim_s)
 
     def _close_session(self, device):
         session = self.sessions.pop(device, None)

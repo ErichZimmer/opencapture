@@ -23,7 +23,6 @@ from opencapture.acquisition import (
     RunSnapshot,
 )
 from opencapture.acquisition.buffer import CaptureBuffer, MIB
-from opencapture.acquisition.simulated import SimulatedDevices
 from opencapture.adapters import (
     CameraAdapter,
     StreamEvent,
@@ -48,6 +47,7 @@ from opencapture.experiment import (
 from opencapture.profiles.library import ProfileLibrary
 from opencapture.user_state import STARTER, UserState
 from opencapture.validation import ProjectError
+from tests.fakes import FakeDevices
 
 
 PACKAGE_DIR = STARTER.parent
@@ -840,9 +840,9 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
     def _controller(self, *, start_timeout: float = 5.0):
         return AcquisitionController(
             self.roots,
-            SimulatedDevices,
+            FakeDevices,
             lock_path=self.tmp / 'controller.lock',
-            capture_source='simulated',
+            capture_source='hardware',
             start_timeout=start_timeout,
         )
 
@@ -932,7 +932,7 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                     (run_dir / 'run.yaml').read_text(encoding='utf-8')
                 )
                 self.assertEqual(report['outcome'], 'success')
-                self.assertEqual(report['capture_source'], 'simulated')
+                self.assertEqual(report['capture_source'], 'hardware')
                 self.assertNotIn('review_pending', report)
 
                 columns, rows = _read_csv_rows(run_dir / 'frames.csv')
@@ -995,7 +995,7 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertIn('unpaired_000001.tif', rows[0]['path'])
 
     def test_physical_start_ignores_short_software_start_timeout(self) -> None:
-        # SimulatedDevices waits 0.2 s before physical start; start_timeout of
+        # FakeDevices waits 0.2 s before physical start; start_timeout of
         # 0.1 s must only govern device preparation, not physical waiting.
         controller = self._controller(start_timeout=0.1)
         plan = self._plan(
@@ -1299,10 +1299,10 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             '    def load(self, clock_params, pulse_params):\n'
             '        self.transcript.append({"load": True})\n\n'
             '    def arm(self):\n'
-            '        self.state = "ARMED"\n\n'
+            '        self.state = "IDLE"\n\n'
             '    def start(self):\n'
             '        self.state = "RUNNING"\n\n'
-            '    def status(self):\n'
+            '    def _get_status(self):\n'
             '        return self.state\n\n'
             '    def stop(self):\n'
             '        self.stop_calls += 1\n'
@@ -1349,10 +1349,37 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         self.assertIsInstance(sync.capabilities(), SynchronizerCapabilities)
         with sync.open('custom:S1') as connected:
             self.assertEqual(connected.identity, 'CustomSync custom:S1')
+            self.assertEqual(connected.get_status(), 'IDLE')
+            connected.start()
+            self.assertEqual(connected.get_status(), 'RUNNING')
+            connected.state = 'BOGUS'
+            with self.assertRaises(ValueError):
+                connected.get_status()
             self.assertFalse(hasattr(connected, 'disarm_sequence'))
             self.assertEqual(connected.stop(), 'IDLE')
             self.assertEqual(connected.stop_calls, 1)
         self.assertEqual(sync.closed_status, 'IDLE')
+
+        from unittest.mock import patch
+
+        from opencapture.adapters.opensync import OpenSyncAdapter
+
+        opensync = OpenSyncAdapter()
+        expected_map = {
+            'IDLE': 'IDLE',
+            'ABORTED': 'IDLE',
+            'ARMING': 'RUNNING',
+            'RUNNING': 'RUNNING',
+            'DISARMING': 'RUNNING',
+            'ABORT_REQUESTED': 'RUNNING',
+            'ABORTING': 'RUNNING',
+        }
+        for raw, normalized in expected_map.items():
+            with patch.object(opensync, '_get_raw_status', return_value=raw):
+                self.assertEqual(opensync.get_status(), normalized)
+        with patch.object(opensync, '_get_raw_status', return_value='UNKNOWN'):
+            with self.assertRaises(ValueError):
+                opensync.get_status()
 
         class _FailingSync(sync_cls):
             def connect(self, device_id):
@@ -1435,17 +1462,25 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
                 )
         self.assertEqual(exit_info.exception.code, 2)
 
-    def test_cli_run_simulate_creates_finalized_dataset(self) -> None:
+    def test_cli_run_creates_finalized_dataset(self) -> None:
+        from unittest.mock import patch
+
         yaml_path = self._write_fast_experiment()
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            patch(
+                'opencapture.acquisition.hardware.HardwareDevices',
+                FakeDevices,
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             code = main(
                 [
                     'run',
                     str(yaml_path),
-                    '--simulate',
                     '--projects',
                     str(self.dest),
                 ]
@@ -1465,7 +1500,7 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
         )
         self.assertEqual(report['outcome'], 'success')
         self.assertEqual(report['completed_samples'], 2)
-        self.assertEqual(report['capture_source'], 'simulated')
+        self.assertEqual(report['capture_source'], 'hardware')
 
         columns, rows = _read_csv_rows(run_dir / 'frames.csv')
         self.assertEqual(columns, EXPECTED_INDEX_COLUMNS)

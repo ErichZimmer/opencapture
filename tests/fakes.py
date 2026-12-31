@@ -1,24 +1,48 @@
 import math
 import time
+from collections import deque
 from threading import Event
+from time import monotonic
 
 import numpy as np
+from PIL import Image, ImageDraw
 
-from ..adapters.camera import CameraStream, Frame, StreamEvent
-from .sequence import finite_waveform
+from opencapture.acquisition.sequence import finite_waveform
+from opencapture.adapters.camera import CameraStream, Frame, StreamEvent
+from opencapture.calibration.rig import camera_records, project_exposures
+from opencapture.validation import (
+    ProjectError,
+    check_camera_output,
+    saved_camera_output,
+)
 
 
 __all__ = [
-    'SimulatedCamera',
-    'SimulatedDevices',
-    'simulated_region',
+    'EmptyInventory',
+    'FakeCalibrationRig',
+    'FakeCamera',
+    'FakeDevices',
 ]
 
-_SIMULATED_PHYSICAL_DELAY = 0.2
+_PHYSICAL_START_DELAY = 0.2
 
 
-def simulated_region(camera: dict) -> tuple[int, int, int, int]:
-    # The two-pixel test pattern bottoms out at one output pixel.
+class EmptyInventory:
+    latest = None
+
+    def snapshot(self, refresh: bool = False) -> dict:
+        return {
+            'devices': [],
+            'cameraDevices': [],
+            'issues': [],
+            'producers': [],
+        }
+
+    def verify_camera_profile(self, slot, device, profile) -> None:
+        return None
+
+
+def _fake_region(camera: dict) -> tuple[int, int, int, int]:
     size = 1 if camera.get('sensor_binning') else 2
     roi = camera.get('roi')
     if roi is None:
@@ -43,7 +67,6 @@ def _camera_trigger_offsets(plan, shift):
         if event['camera_outputs']
     ]
     if roles == ('A', 'B') and len(offsets) == 1:
-        # A native shutter opens B internally after Exposure 1 and the gap.
         interval = sequence['programmed_ab_spacing_us']
         camera = plan['cameras'][0]
         timing = camera['profile']['timingByDepth'][camera['pixel_format']]
@@ -60,7 +83,6 @@ def _illumination_end_offsets(events, roles, shift):
         for event in events
         if event['illumination_output'] is not None
     ]
-    # Both autocorrelation pulses illuminate the same camera frame.
     if roles == ('autocorrelation',):
         return [max(pulse_ends)]
 
@@ -85,8 +107,8 @@ def _build_pattern_pixels(slot, sample, order, bits, gain, binned, region):
     )
 
 
-class SimulatedCamera:
-    def __init__(self, sync: 'SimulatedDevices', camera: dict) -> None:
+class FakeCamera:
+    def __init__(self, sync: 'FakeDevices', camera: dict) -> None:
         self.sync = sync
         self.slot = camera['alias']
         self.serial = camera['serial']
@@ -95,7 +117,7 @@ class SimulatedCamera:
 
         gain_db = max(-120, min(120, camera.get('gain_db', 0)))
         self.gain = 10 ** (gain_db / 20)
-        self.region = simulated_region(camera)
+        self.region = _fake_region(camera)
         self.first_edge = 0
         self.order = 0
         self.armed = False
@@ -160,37 +182,12 @@ class SimulatedCamera:
         self.armed = False
 
 
-class SimulatedDevices:
-    """
-    Deterministic simulated synchronizer implementing ``CaptureDevices``.
-
-    Advances firmware states and camera/illumination edge counts using
-    ``time.monotonic`` so demo and simulated CLI captures exercise the same
-    lifecycle as physical hardware.
-
-    Parameters
-    ----------
-    selector : str
-        Device selector label recorded on the instance.
-    transcript : list of dict or None, optional
-        Optional mutable command log exposed on ``self.transcript``.
-
-    Attributes
-    ----------
-    selector : str
-        Device selector label.
-    transcript : list of dict
-        Mutable command transcript list matching ``HardwareDevices``.
-    diagnostics : dict
-        Per-camera diagnostic metadata dictionary.
-    camera_adapters : dict
-        Empty mapping matching ``HardwareDevices.camera_adapters``.
-    """
-
+class FakeDevices:
     def __init__(
         self,
         selector: str,
         transcript: list | None = None,
+        **_kwargs,
     ) -> None:
         self.selector = selector
         self.transcript = [] if transcript is None else transcript
@@ -222,26 +219,11 @@ class SimulatedDevices:
         plan: dict,
         stop_requested: Event | None = None,
     ) -> None:
-        """
-        Load sequence timing from ``plan`` and reset simulated edge counters.
-
-        Parameters
-        ----------
-        plan : dict
-            Resolved capture plan dictionary.
-        stop_requested : threading.Event or None, optional
-            Cancellation event checked before programming.
-
-        Raises
-        ------
-        ValueError
-            If a camera ROI exceeds the simulated sensor dimensions.
-        """
         if stop_requested is not None and stop_requested.is_set():
             return
 
         for camera in plan['cameras']:
-            simulated_region(camera)
+            _fake_region(camera)
 
         sequence = plan['sequence']
         self.roles = tuple(sequence['frame_roles'])
@@ -287,31 +269,13 @@ class SimulatedDevices:
         self.program_until_stopped(plan, cancelled)
 
     def arm_sequence(self) -> None:
-        """
-        Arm the loaded simulated sequence and schedule physical start if set.
-        """
         self.armed = True
         self.stopped = False
         if self.physical_start_mode:
-            self.physical_start_at = (
-                time.monotonic() + _SIMULATED_PHYSICAL_DELAY
-            )
+            self.physical_start_at = time.monotonic() + _PHYSICAL_START_DELAY
 
     def open_camera(self, camera: dict) -> CameraStream:
-        """
-        Create an unarmed simulated camera stream for ``camera``.
-
-        Parameters
-        ----------
-        camera : dict
-            Serialized camera assignment from the resolved plan.
-
-        Returns
-        -------
-        CameraStream
-            Unarmed simulated camera stream bound to ``camera``.
-        """
-        return SimulatedCamera(self, camera)
+        return FakeCamera(self, camera)
 
     def _timed_count(self, elapsed, offsets):
         due = 0
@@ -356,27 +320,15 @@ class SimulatedDevices:
             self.first_edge_at = None
 
     def status(self) -> str:
-        """
-        Advance and return the simulated synchronizer firmware state.
-
-        Returns
-        -------
-        str
-            Current simulated state (such as ``'IDLE'`` or ``'RUNNING'``).
-        """
         if (
             self.physical_start_at is not None
             and time.monotonic() >= self.physical_start_at
         ):
             self.physical_start_at = None
-            self.state = 'ARMING'
-
-        observed = self.state
-
-        if observed == 'ARMING':
             self.running_since = time.monotonic()
             self.state = 'RUNNING'
-        elif observed == 'RUNNING':
+
+        if self.state == 'RUNNING':
             now = time.monotonic()
             if self.frequency is None:
                 if self.first_edge_at is None and self.edges < self.total:
@@ -388,21 +340,14 @@ class SimulatedDevices:
                 finished = now - self.running_since >= self.sequence_end
 
             if self.edges == self.total and finished:
-                self.state = 'DISARMING'
-        elif observed == 'DISARMING':
-            self.state = 'IDLE'
-        elif observed == 'ABORT_REQUESTED':
-            self.state = 'ABORTING'
-        elif observed == 'ABORTING':
-            self.state = 'ABORTED'
+                self.state = 'IDLE'
+                return 'RUNNING'
 
-        return observed
+        return self.state
 
     def start(self) -> None:
-        """
-        Transition the armed simulated sequence into ``'ARMING'``.
-        """
-        self.state = 'ARMING'
+        self.running_since = time.monotonic()
+        self.state = 'RUNNING'
 
     def current_edges(self) -> int:
         if self.state == 'RUNNING':
@@ -415,31 +360,191 @@ class SimulatedDevices:
         return self.edges
 
     def stop(self) -> str | None:
-        """
-        Request an abort on the simulated synchronizer.
-
-        Returns
-        -------
-        None
-            Abort settles through subsequent ``status()`` observations.
-        """
         self.current_edges()
         self.physical_start_at = None
         self.armed = False
-        if not self.stopped:
-            self.stopped = True
-            self.state = 'ABORT_REQUESTED'
-        return None
+        self.stopped = True
+        self.state = 'IDLE'
+        return 'IDLE'
 
     def close(self) -> str | None:
-        """
-        Release simulated session state and return any quiescent status.
-
-        Returns
-        -------
-        str or None
-            Current quiescent state if ``'IDLE'`` or ``'ABORTED'``.
-        """
         self.physical_start_at = None
         self.armed = False
-        return self.state if self.state in ('IDLE', 'ABORTED') else None
+        return 'IDLE' if self.state == 'IDLE' else None
+
+
+def _fixture_output(slot, record, profile):
+    output = saved_camera_output(record)
+    check_camera_output(slot, output, profile)
+
+    bits = int(output['bitDepth'][4:])
+    factor = 2 if output['sensorBinning'] else 1
+    width, height = 640 // factor, 384 // factor
+    roi = record.get('roi') or {
+        'xStart': 0,
+        'yStart': 0,
+        'xEnd': width,
+        'yEnd': height,
+    }
+    if roi['xEnd'] > width:
+        raise ProjectError(f'{slot}: X end exceeds {width}.')
+    if roi['yEnd'] > height:
+        raise ProjectError(f'{slot}: Y end exceeds {height}.')
+
+    gain_db = max(-120, min(120, output['gainDb']))
+
+    return roi, bits, factor, gain_db
+
+
+def _project_target(x, y, dx, dy, factor):
+    projected_x = 78 + x * (1 - y * 0.00024) + y * 0.12 + dx
+    projected_y = 36 + y - x * 0.032 + dy
+    return projected_x / factor, projected_y / factor
+
+
+class FakeCalibrationRig:
+    source = 'Test cameras'
+    sync_available = True
+    supports_trigger = True
+    min_rate = 0
+    max_rate = 30.0
+
+    def __init__(self, workspace: dict) -> None:
+        self.cameras = camera_records(workspace)
+        self.exposures = project_exposures(workspace)
+        self.limits = {}
+        self.outputs = {}
+
+        profiles = {
+            row['id']: row for row in workspace['opensync']['cameraProfiles']
+        }
+        for camera in workspace['project']['cameras']:
+            slot = camera['slot']
+            device_id = camera['deviceId']
+            profile = profiles[camera['profileId']]
+            self.limits[device_id] = (
+                max(1, math.ceil(profile.get('minExposureUs') or 1)),
+                profile.get('maxExposureUs'),
+            )
+            record = workspace['cameraFiles'][slot]
+            self.outputs[device_id] = _fixture_output(slot, record, profile)
+
+        self.trigger_count = 0
+        self.pending = deque()
+        self.mode = None
+        self.period = None
+        self.due = 0.0
+
+    def open(self) -> None:
+        pass
+
+    def preview(self, device_id: str) -> Image.Image:
+        return self._image(device_id, int(monotonic() * 3))
+
+    def _image(self, device_id, pose):
+        index = 0
+        for i, camera in enumerate(self.cameras):
+            if camera['deviceId'] == device_id:
+                index = i
+                break
+
+        phase = (pose % 60) * math.tau / 60
+        dx = 7 * math.sin(phase) + index * 12
+        dy = 5 * math.cos(phase) - index * 3
+
+        exposure_ratio = self.exposures[device_id] / 300
+        gain = min(2.1, max(0.08, math.sqrt(exposure_ratio)))
+        roi, bits, factor, gain_db = self.outputs[device_id]
+        gain *= 10 ** (gain_db / 20)
+
+        width = roi['xEnd'] - roi['xStart']
+        height = roi['yEnd'] - roi['yStart']
+        dx -= roi['xStart'] * factor
+        dy -= roi['yStart'] * factor
+
+        image = Image.new('L', (width, height), 34)
+        drawing = ImageDraw.Draw(image)
+        corners = [
+            _project_target(0, 0, dx, dy, factor),
+            _project_target(490, 0, dx, dy, factor),
+            _project_target(490, 318, dx, dy, factor),
+            _project_target(0, 318, dx, dy, factor),
+        ]
+        drawing.polygon(corners, fill=191)
+
+        for row in range(9):
+            for col in range(14):
+                x, y = _project_target(
+                    24 + 34 * col,
+                    23 + 34 * row,
+                    dx,
+                    dy,
+                    factor,
+                )
+                r = (7.3 - 0.09 * row) / factor
+                drawing.ellipse((x - r, y - r, x + r, y + r), fill=26)
+                if row == 4 and col == 6:
+                    span = r * 1.8
+                    drawing.line((x - span, y, x + span, y), fill=26, width=3)
+                    drawing.line((x, y - span, x, y + span), fill=26, width=3)
+
+        levels = [min(255, round(value * gain)) for value in range(256)]
+        image = image.point(levels)
+        if bits > 8:
+            pixels = np.asarray(image, dtype=np.uint16) << (bits - 8)
+            image = Image.fromarray(pixels)
+            image.info['sensorBits'] = bits
+
+        return image
+
+    def start(self, mode: str, rate: float | None) -> None:
+        self.pending.clear()
+        self.mode = mode
+        self.period = None
+        if mode == 'timed':
+            self.period = 1 / rate
+            self.due = monotonic() + self.period
+
+    def software_trigger(self) -> None:
+        if self.mode == 'triggered':
+            self.trigger_count += 1
+            self.pending.append(self.trigger_count)
+
+    def next_group(self):
+        if self.mode == 'timed' and monotonic() >= self.due:
+            self.trigger_count += 1
+            self.pending.append(self.trigger_count)
+            self.due += self.period
+
+        if not self.pending:
+            return None
+
+        trigger = self.pending.popleft()
+        frames = {
+            device: {
+                'triggerId': trigger,
+                'exposureUs': exposure,
+                'image': self._image(device, trigger),
+            }
+            for device, exposure in self.exposures.items()
+        }
+
+        return trigger, frames
+
+    def stop(self) -> None:
+        self.mode = None
+        self.pending.clear()
+
+    def finish_groups(self):
+        stopped = monotonic()
+        while self.mode == 'timed' and self.due <= stopped:
+            self.trigger_count += 1
+            self.pending.append(self.trigger_count)
+            self.due += self.period
+
+        self.mode = None
+        while self.pending:
+            yield self.next_group()
+
+    def close(self) -> None:
+        self.stop()

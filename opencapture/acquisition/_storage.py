@@ -1,15 +1,7 @@
-from concurrent.futures import wait
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ._writer import (
-    _DatasetWriter,
-    _WriterDisconnected,
-    _allocate_dataset,
-    _initialize_images,
-    _report_matches,
-    _write_metadata,
-)
+from ..dataset import RunDataset
 from .buffer import CaptureBuffer
 
 
@@ -34,47 +26,14 @@ class _RunStorage:
         self.report_pending = False
         self.first_image = None
 
-        self.writer = None
-        self.writer_closing = False
-
-    def open_writer(self):
-        self.writer = _DatasetWriter(self.dataset)
-        try:
-            self.writer.wait_ready()
-        except Exception:
-            self.close_writer(terminate=True)
-            raise
-
-    def close_writer(self, *, terminate):
-        if self.writer is None:
-            return
-
-        self.writer_closing = True
-        self.writer.close(terminate, self.run.controller.write_timeout)
-        self.writer = None
-        self.writer_closing = False
-
     def prepare(self, image_layout):
         run = self.run
-
-        # A console interrupt can terminate a spawning child before it
-        # installs its signal handler. No dataset request has been sent.
-        for attempt in range(2):
-            try:
-                self.open_writer()
-                break
-            except _WriterDisconnected:
-                if run.stop_requested.is_set():
-                    return False
-                if attempt:
-                    raise
-
         try:
-            self.dataset = self.run_metadata_io(
-                _allocate_dataset,
+            self.dataset = RunDataset(
                 run.plan,
                 run.controller.roots,
                 image_layout,
+                initialize_images=False,
             )
         except Exception as error:
             parent = Path(run.document['destination']['path'])
@@ -83,12 +42,12 @@ class _RunStorage:
 
         run.controller._publish(run.snapshot())
 
-        self.run_metadata_io(_initialize_images)
-        self.run_metadata_io(_write_metadata, 'experiment.yaml', run.document)
+        self.dataset.initialize_images()
+        self.dataset.write_yaml('experiment.yaml', run.document)
         if run.stop_requested.is_set():
             return False
 
-        self.run_metadata_io(_write_metadata, 'run.yaml', run.report())
+        self.dataset.write_yaml('run.yaml', run.report())
         if run.stop_requested.is_set():
             return False
 
@@ -104,28 +63,6 @@ class _RunStorage:
     def stage_frame(self, camera, frame):
         self.dataset.validate_pixels(camera.slot, frame.pixels)
         self.buffer.append(camera.slot, camera.received, frame)
-
-    def run_metadata_io(self, operation, *args):
-        if self.writer_closing:
-            raise RuntimeError('Dataset writer exit could not be confirmed.')
-        if self.writer is None:
-            self.open_writer()
-
-        timeout = self.run.controller.write_timeout
-        result = self.writer.submit(operation, *args)
-
-        try:
-            done, _ = wait([result], timeout=timeout)
-            if not done:
-                raise RuntimeError('Dataset I/O deadline expired.')
-            return result.result()
-        except Exception as error:
-            try:
-                self.close_writer(terminate=True)
-            except Exception as close_error:
-                msg = f'{error}. Dataset writer cleanup failed: {close_error}'
-                raise RuntimeError(msg) from close_error
-            raise
 
     def discard_incomplete_buffer(self):
         if self.buffer.complete:
@@ -207,49 +144,8 @@ class _RunStorage:
             self.dataset.close()
             self.dataset_closed = True
 
-    def verify_report(self, report):
-        try:
-            return self.run_metadata_io(_report_matches, report)
-        except Exception:
-            if self.writer_closing:
-                raise
-
-        # Read once more on a fresh connection after a transient I/O error.
-        return self.run_metadata_io(_report_matches, report)
-
     def persist_report(self):
-        run = self.run
-        try:
-            if self.dataset is None:
-                return
+        if self.dataset is None:
+            return
 
-            # A rename can succeed even if its acknowledgement is lost.
-            # Only publish a revised failure after observing a mismatch.
-            for attempt in range(2):
-                report = run.report()
-                try:
-                    self.run_metadata_io(_write_metadata, 'run.yaml', report)
-                    return
-                except Exception as error:
-                    if self.writer_closing:
-                        raise
-                    write_error = error
-
-                try:
-                    if self.verify_report(report):
-                        return
-                except Exception as read_error:
-                    msg = (
-                        f'{write_error}. Could not verify run.yaml: '
-                        f'{read_error}'
-                    )
-                    raise RuntimeError(msg) from read_error
-
-                if attempt:
-                    raise write_error
-
-                run.fault(f'Could not finalize dataset: {write_error}')
-                run.outcome = 'failure'
-        finally:
-            if not self.writer_closing:
-                self.close_writer(terminate=False)
+        self.dataset.write_yaml('run.yaml', self.run.report())

@@ -3,8 +3,8 @@
 Examples
 ========
 
-OpenCapture includes two sample projects for immediate testing in simulated
-demo mode.
+OpenCapture includes two sample projects for inspecting project layout,
+offline timing visualization, and Experiment YAML validation.
 
 Bundled sample projects
 -----------------------
@@ -33,14 +33,12 @@ Print the path to the bundled samples in your active Python environment:
    python -c "from pathlib import Path; import opencapture; print(Path(opencapture.__file__).parent / 'samples')"
 
 Copy either folder into a writable directory outside ``~/.opencapture/``, start
-``opencapture serve --demo``, and load the copy through **Projects → Load
-Project...**. To validate or simulate ``jet-experiment/experiment.yaml`` from
-the CLI:
+``opencapture``, and load the copy through **Projects → Load Project...**. To
+validate ``jet-experiment/experiment.yaml`` offline from the CLI:
 
 .. code-block:: console
 
    opencapture validate path/to/jet-experiment/experiment.yaml --projects path/to/output
-   opencapture run path/to/jet-experiment/experiment.yaml --simulate --projects path/to/output
 
 Laboratory experiment gallery
 -----------------------------
@@ -65,4 +63,4 @@ Laboratory experiment gallery
          +++
          Coming soon
 
-For a step-by-step simulated walkthrough, see :doc:`../users_guide/quickstart`.
+For a step-by-step walkthrough, see :doc:`../users_guide/quickstart`.

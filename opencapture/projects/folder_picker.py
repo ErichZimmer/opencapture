@@ -192,4 +192,5 @@ class DesktopPicker:
             with job.output:
                 if job.process.poll() is None:
                     job.process.kill()
+                    
                 job.process.wait()

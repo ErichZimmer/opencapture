@@ -16,6 +16,7 @@ import opencapture
 from opencapture.app import create_app
 from opencapture.dataset import read_frame
 from opencapture.user_state import UserState
+from tests.fakes import EmptyInventory, FakeCalibrationRig, FakeDevices
 
 
 __all__ = [
@@ -54,7 +55,9 @@ class _HttpApiTestCase(unittest.TestCase):
         self.state = UserState(self.state_dir)
         self.app = create_app(
             self.projects_dir,
-            demo=True,
+            capture_rig=FakeCalibrationRig,
+            capture_devices=FakeDevices,
+            inventory=EmptyInventory(),
             user_state=self.state,
         )
         self.client = self.app.test_client()
@@ -230,13 +233,10 @@ class TestProjectsLifecycle(_HttpApiTestCase):
 
         self.assertEqual(jet['project']['id'], 'jet-experiment')
         self.assertEqual(wake['project']['id'], 'wake-experiment')
-        self.assertTrue(jet['demo'])
-        self.assertTrue(wake['demo'])
 
         listed = self.client.get('/api/projects')
         self.assertEqual(listed.status_code, 200)
         index = listed.get_json()
-        self.assertTrue(index['demo'])
         self.assertEqual(index['defaultId'], 'jet-experiment')
         self.assertEqual(
             [row['id'] for row in index['projects']],
@@ -934,7 +934,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         )
         self.assertEqual(apply_resp.status_code, 200)
         applied = apply_resp.get_json()
-        self.assertEqual(applied['source'], 'simulated')
+        self.assertEqual(applied['source'], 'hardware')
         self.assertTrue(applied['ready'])
         self.assertIsInstance(applied['commands'], list)
         self.assertTrue((project_dir / 'synchronizer-timing.json').is_file())
@@ -1149,7 +1149,7 @@ class TestCalibrationLifecycle(_HttpApiTestCase):
 
         session = opened.get_json()
         self.assertEqual(session['state'], 'idle')
-        self.assertEqual(session['source'], 'Fixture cameras')
+        self.assertEqual(session['source'], 'Test cameras')
         self.assertTrue(session['canAcquire'])
         self.assertTrue(session['supportsTrigger'])
         self.assertEqual(session['groups'], [])

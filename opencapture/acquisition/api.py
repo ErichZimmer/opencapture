@@ -25,7 +25,6 @@ from ..projects.folders import project_capture_lock, safe_child
 from ..validation import ProjectError, object_fields
 from .controller import AcquisitionController, RunSnapshot
 from .hardware import HardwareDevices
-from .simulated import SimulatedDevices
 
 
 __all__ = [
@@ -244,12 +243,18 @@ def _load_project_acquisition(projects, project):
 
 
 class _CaptureSessions:
-    def __init__(self, projects, lock_path, demo, registry):
+    def __init__(
+        self,
+        projects,
+        lock_path,
+        registry,
+        device_factory=None,
+    ):
         self.projects = projects
         self.lock_path = lock_path
-        self.demo = demo
         self.registry = registry
-        self.source = 'simulated' if demo else 'hardware'
+        self.device_factory = device_factory
+        self.source = 'hardware'
 
         self.sessions = {}
         self.latest = {}
@@ -266,8 +271,8 @@ class _CaptureSessions:
         self.project_lock = cache(project_capture_lock)
 
     def _device_factory(self, plan):
-        if self.demo:
-            return SimulatedDevices
+        if self.device_factory is not None:
+            return self.device_factory
 
         sync = plan['synchronizer']
         adapter = selected_synchronizer(
@@ -662,16 +667,17 @@ class _CaptureAPI:
 def acquisition_routes(
     projects,
     lock_path: Path | str | None,
-    demo: bool,
     payload: Callable[[], dict],
     registry: AdapterRegistry | None = None,
+    *,
+    device_factory: Callable | None = None,
 ) -> tuple[Blueprint, Callable[[], set[str]]]:
     api = Blueprint(
         'capture',
         __name__,
         url_prefix='/api/projects/<project>/capture',
     )
-    service = _CaptureSessions(projects, lock_path, demo, registry)
+    service = _CaptureSessions(projects, lock_path, registry, device_factory)
     handlers = _CaptureAPI(service, payload)
 
     api.add_url_rule(

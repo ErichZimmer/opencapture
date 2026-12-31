@@ -1,6 +1,5 @@
 from time import monotonic, sleep
 
-from ..acquisition.controller import QUIESCENT
 from ..acquisition.sequence import camera_only_plan, synchronizer_config
 from ..adapters.registry import selected_synchronizer
 from ..validation import ProjectError, saved_synchronizer_selector
@@ -56,7 +55,7 @@ class CalibrationSynchronizer:
         if expected is not None and identity != expected:
             msg = 'Synchronizer identity differs from host wiring.'
             raise RuntimeError(msg)
-        if self.capture.status() not in QUIESCENT:
+        if self.capture.get_status() != 'IDLE':
             msg = 'The synchronizer must be idle before calibration.'
             raise RuntimeError(msg)
 
@@ -140,11 +139,11 @@ class CalibrationSynchronizer:
         deadline = monotonic() + 3
 
         while monotonic() < deadline:
-            status = self.capture.status()
+            status = self.capture.get_status()
             if status == 'RUNNING':
                 self.next_status = monotonic() + 0.5
                 return
-            if status not in ('ARMING', 'IDLE'):
+            if status != 'IDLE':
                 msg = (
                     'Calibration could not start. Device reported '
                     f'{status}.'
@@ -166,7 +165,7 @@ class CalibrationSynchronizer:
             return
 
         self.next_status = monotonic() + 0.5
-        status = self.capture.status()
+        status = self.capture.get_status()
         if status != 'RUNNING':
             msg = f'Synchronizer calibration reported {status}.'
             raise RuntimeError(msg)
@@ -175,8 +174,8 @@ class CalibrationSynchronizer:
         if self.capture is not None:
             status = self.capture.stop()
             if status is None:
-                status = self.capture.status()
-            if status not in QUIESCENT:
+                status = self.capture.get_status()
+            if status != 'IDLE':
                 msg = f'Calibration stop was not confirmed: {status}.'
                 raise RuntimeError(msg)
 

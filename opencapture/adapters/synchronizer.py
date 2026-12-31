@@ -6,10 +6,13 @@ from typing import Self
 
 
 __all__ = [
+    'SYNCHRONIZER_STATES',
     'SynchronizerAdapter',
     'SynchronizerCapabilities',
     'SynchronizerOpenError',
 ]
+
+SYNCHRONIZER_STATES = ('IDLE', 'RUNNING')
 
 
 @dataclass(frozen=True)
@@ -218,26 +221,44 @@ class SynchronizerAdapter(ABC):
         pass
 
     @abstractmethod
-    def status(self) -> str:
+    def _get_status(self) -> str:
         """
-        Query and return the current synchronizer state string.
+        Query the device and return ``'IDLE'`` or ``'RUNNING'``.
+        """
+        pass
+
+    def get_status(self) -> str:
+        """
+        Query and return the normalized synchronizer state.
 
         Returns
         -------
         str
-            Current device state (for example ``'IDLE'`` or ``'RUNNING'``).
+            Normalized state: ``'IDLE'`` or ``'RUNNING'``.
+
+        Raises
+        ------
+        ValueError
+            If the adapter returns a state outside ``SYNCHRONIZER_STATES``.
         """
-        pass
+        state = self._get_status()
+        if state not in SYNCHRONIZER_STATES:
+            msg = (
+                f'Invalid synchronizer status {state!r}; '
+                f'expected one of {SYNCHRONIZER_STATES}.'
+            )
+            raise ValueError(msg)
+        return state
 
     @abstractmethod
     def stop(self) -> str | None:
         """
-        Stop an active or armed sequence and confirm a quiescent state.
+        Stop an active or armed sequence and confirm an ``'IDLE'`` state.
 
         Returns
         -------
         str or None
-            Terminal device state if observed during stop.
+            Normalized terminal state (``'IDLE'``) if observed during stop.
         """
         pass
 
@@ -249,7 +270,7 @@ class SynchronizerAdapter(ABC):
         Returns
         -------
         str or None
-            Terminal device state if observed during cleanup.
+            Normalized terminal state (``'IDLE'``) if observed during cleanup.
         """
         pass
 

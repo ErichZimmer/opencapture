@@ -152,6 +152,7 @@ def selected_camera(identifier: str, registry=None):
 
     driver = registry.camera(identifier)
     factory = getattr(driver, 'from_state', None)
+    
     return partial(factory, registry.state) if factory else driver
 
 
@@ -223,6 +224,7 @@ class AdapterRegistry:
         """
         if (state_root / MANIFEST).exists():
             return cls(UserState(state_root, initialize=False))
+        
         return None
 
     @classmethod
@@ -244,6 +246,7 @@ class AdapterRegistry:
         installed = cls.installed(state_root)
         if installed is not None:
             return installed
+        
         return cls(UserState(STARTER, initialize=False))
 
     def catalog(self) -> dict:
@@ -276,6 +279,7 @@ class AdapterRegistry:
             )
 
         records.sort(key=lambda record: record['name'].casefold())
+
         return {
             'revision': manifest.get('adapterRevision', 1),
             'adapters': records,
@@ -448,6 +452,7 @@ class AdapterRegistry:
                 destination,
                 contents,
             )
+
             return self._catalog(manifest)
 
     def install(self, identifier: str, source_path: str | Path) -> str:

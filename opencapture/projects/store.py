@@ -196,13 +196,11 @@ class ProjectStore:
         inventory=None,
         *,
         user_state,
-        demo: bool = False,
     ) -> None:
         self.state = user_state
         self.state_root = self.state.root
         self.library = library
         self.inventory = inventory
-        self.demo = demo
 
         self.root = outside_state(root, self.state_root)
         self.lock = self.state.project_registry_lock()
@@ -399,7 +397,6 @@ class ProjectStore:
             'projects': projects,
             'defaultId': initial,
             'root': {**ROOT, 'path': str(self.root)},
-            'demo': self.demo,
         }
 
     def _project_data(self, identifier, folder):
@@ -477,7 +474,6 @@ class ProjectStore:
             'opensync': catalog,
             'profileRevision': library['revision'],
             'projectPath': str(folder),
-            'demo': self.demo,
             'inventoryIssues': issues,
         }
 
@@ -977,11 +973,7 @@ class ProjectStore:
                 msg = 'Choose a current shared profile for a new assignment.'
                 raise ProjectError(msg)
 
-        if (
-            section == 'cameras'
-            and not self.demo
-            and self.inventory is not None
-        ):
+        if section == 'cameras' and self.inventory is not None:
             for row in assigned:
                 if (row.device_id, row.profile_id) in retained:
                     continue

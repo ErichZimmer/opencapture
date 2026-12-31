@@ -232,14 +232,14 @@ class HardwareDevices:
 
     def status(self) -> str:
         """
-        Query and return the current synchronizer firmware state.
+        Query and return the normalized synchronizer state.
 
         Returns
         -------
         str
-            Current synchronizer status string.
+            Normalized synchronizer status (``'IDLE'`` or ``'RUNNING'``).
         """
-        return self.synchronizer.status()
+        return self.synchronizer.get_status()
 
     def start(self) -> None:
         """

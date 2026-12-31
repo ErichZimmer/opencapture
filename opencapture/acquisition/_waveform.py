@@ -257,6 +257,13 @@ def _resolve_sample_period_us(plan, waveform):
     return period_us
 
 
+def _first_enabled(values):
+    for value in values:
+        if value != 'disabled':
+            return value
+    return None
+
+
 def synchronizer_config(plan: dict) -> tuple[dict, dict]:
     capture = plan['capture']
     sync = plan['synchronizer']
@@ -278,8 +285,8 @@ def synchronizer_config(plan: dict) -> tuple[dict, dict]:
     warm_up = capture['warm_up_triggers'] or 0
     samples = capture['samples'] or 0
     skips = capture['trigger_skips'] or 0
-    trigger = next((v for v in sync['trigger'] if v != 'disabled'), None)
-    gate = next((v for v in sync['gate'] if v != 'disabled'), None)
+    trigger = _first_enabled(sync['trigger'])
+    gate = _first_enabled(sync['gate'])
 
     functions = sync['outputs']
     overrides = sync.get('gated', [None] * len(functions))

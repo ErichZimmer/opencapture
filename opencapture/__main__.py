@@ -36,11 +36,6 @@ def _build_parser():
     )
     run = commands.add_parser('run', help='record a finite camera capture')
 
-    run.add_argument(
-        '--simulate',
-        action='store_true',
-        help='use deterministic simulated devices',
-    )
     for command in (validate, run):
         command.add_argument('experiment', metavar='experiment.yaml')
         command.add_argument(
@@ -140,25 +135,19 @@ def _validate(parser, args):
 
 def _run(parser, args):
     from .acquisition.controller import AcquisitionController
+    from .acquisition.hardware import HardwareDevices
+    from .adapters.registry import selected_synchronizer
 
     plan, roots = _resolve_plan(parser, args)
-    if args.simulate:
-        from .acquisition.simulated import SimulatedDevices
-
-        devices = SimulatedDevices
-    else:
-        from .acquisition.hardware import HardwareDevices
-        from .adapters.registry import selected_synchronizer
-
-        sync = plan.as_dict()['synchronizer']
-        adapter = selected_synchronizer(sync['profile']['adapter'])
-        adapter.validate_selector(sync['device'])
-        devices = partial(HardwareDevices, adapter_class=adapter)
+    sync = plan.as_dict()['synchronizer']
+    adapter = selected_synchronizer(sync['profile']['adapter'])
+    adapter.validate_selector(sync['device'])
+    devices = partial(HardwareDevices, adapter_class=adapter)
 
     controller = AcquisitionController(
         roots,
         devices,
-        capture_source='simulated' if args.simulate else 'hardware',
+        capture_source='hardware',
     )
     run_id = str(uuid4())
     print(f'Run {run_id}', flush=True)
@@ -331,11 +320,6 @@ def _serve_options(parser):
         help='capture-host directory for project folders',
     )
     parser.add_argument(
-        '--demo',
-        action='store_true',
-        help='use simulated acquisition devices',
-    )
-    parser.add_argument(
         '--port',
         type=int,
         default=5000,
@@ -437,7 +421,6 @@ def _serve(parser, args):
         app = create_app(
             args.projects,
             capture_rig=rig_factory,
-            demo=args.demo,
             user_state=user_state,
         )
     except (OSError, ProjectError, Timeout) as error:

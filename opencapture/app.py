@@ -22,7 +22,6 @@ from .adapters.discovery import DeviceInventory
 from .adapters.registry import AdapterRegistry
 from .calibration.api import calibration_routes
 from .calibration.hardware import hardware_rig_factory
-from .calibration.rig import FixtureRig
 from .calibration.service import CalibrationService
 from .host import capture_host_lock, capture_lock_path
 from .preview import (
@@ -100,6 +99,7 @@ def _send_tiff_stream(stream, filename):
             conditional=False,
         )
         response.content_length = info.st_size
+
         return response.make_conditional(
             request,
             accept_ranges=True,
@@ -140,6 +140,7 @@ def _handle_storage_error(error):
         'The capture host could not access project storage. '
         'Check folder permissions and disk space.'
     )
+
     return jsonify(error=msg), 500
 
 
@@ -150,6 +151,7 @@ def _handle_http_error(error):
     response = error.get_response()
     response.data = current_app.json.dumps({'error': error.description})
     response.content_type = 'application/json'
+
     return response
 
 
@@ -203,11 +205,13 @@ class _WorkspaceAPI:
         body = project_payload()
         workspace, created = self.projects.create(body)
         status = 201 if created else 200
+
         return jsonify(workspace), status
 
     def open_project_directory(self):
         body = project_payload()
         object_fields(body, ('path',), ('path',))
+
         return jsonify(self.projects.open_directory(body['path']))
 
     def load_project(self, identifier):
@@ -222,6 +226,7 @@ class _WorkspaceAPI:
     def update_project(self, identifier, section):
         body = project_payload()
         workspace = self.projects.update(identifier, section, body)
+
         return jsonify(workspace)
 
     def open_folder_picker(self):
@@ -244,6 +249,7 @@ class _WorkspaceAPI:
             if not home.is_absolute() or not home.is_dir():
                 msg = "The capture host user's home directory is unavailable."
                 raise OSError(msg)
+            
             picker_id = self.picker.start(home, token, purpose)
         except (OSError, RuntimeError) as error:
             current_app.logger.warning(
@@ -281,6 +287,7 @@ class _WorkspaceAPI:
         body = project_payload()
         delete = request.method == 'DELETE'
         library = self.profiles.change(category, identifier, body, delete)
+        
         return jsonify(library)
 
     def adapters(self):
@@ -353,6 +360,7 @@ class _WorkspaceAPI:
                 images.append({'name': name, 'directory': False, 'view': view})
 
         images.sort(key=lambda entry: entry['name'].casefold())
+
         return jsonify(entries=folders + images)
 
     def _resolve_image_request(self, identifier, relative, folder):
@@ -402,6 +410,7 @@ class _WorkspaceAPI:
             # Confirmation may have replaced the provisional name between
             # reading its index row and opening the file.
             path, _ = indexed_frame(directory, slot=slot, order=order)
+            
             return path, path.open('rb')
 
     def download_file(self, identifier):
@@ -511,7 +520,8 @@ def create_app(
     root: str | Path | None = None,
     *,
     capture_rig: Callable | None = None,
-    demo: bool = False,
+    capture_devices: Callable | None = None,
+    inventory: DeviceInventory | None = None,
     user_state: UserState | None = None,
 ) -> Flask:
     """
@@ -532,11 +542,13 @@ def create_app(
         Default directory for new project folders. Falls back to
         ``OPENCAPTURE_PROJECT_ROOT`` and then ``~/PIV Experiments``.
     capture_rig : callable or None, optional
-        Calibration capture rig factory. Defaults to a deterministic
-        simulated rig in demo mode, or host hardware calibration otherwise.
-    demo : bool, optional
-        When ``True``, serve captures and calibration against deterministic
-        simulated devices instead of host hardware.
+        Calibration capture rig factory. Defaults to host hardware
+        calibration.
+    capture_devices : callable or None, optional
+        Acquisition ``CaptureDevices`` factory. Defaults to
+        ``HardwareDevices``.
+    inventory : DeviceInventory or None, optional
+        Hardware discovery inventory. Created for ``user_state`` when omitted.
     user_state : UserState or None, optional
         Verified local app-data state manager. Created under
         ``~/.opencapture`` when omitted.
@@ -594,7 +606,8 @@ def create_app(
     user_state.verify()
 
     registry = AdapterRegistry(user_state)
-    inventory = None if demo else DeviceInventory(lock_path, registry)
+    if inventory is None:
+        inventory = DeviceInventory(lock_path, registry)
 
     profiles = ProfileLibrary(
         resolved_profiles,
@@ -605,16 +618,12 @@ def create_app(
         project_root,
         profiles,
         inventory,
-        demo=demo,
         user_state=user_state,
     )
     picker = DesktopPicker()
 
     if capture_rig is None:
-        if demo:
-            capture_rig = FixtureRig
-        else:
-            capture_rig = hardware_rig_factory(registry=registry)
+        capture_rig = hardware_rig_factory(registry=registry)
 
     calibration = CalibrationService(projects, capture_rig, lock_path)
     app.register_blueprint(calibration_routes(calibration, project_payload))
@@ -622,9 +631,9 @@ def create_app(
     capture, busy_projects = acquisition_routes(
         projects,
         lock_path,
-        demo,
         project_payload,
         registry,
+        device_factory=capture_devices,
     )
     app.register_blueprint(capture)
 

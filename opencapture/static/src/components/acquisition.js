@@ -404,10 +404,7 @@ export async function showApply(project, start, trigger) {
     );
     const title = result.ready ? 'Synchronizer settings' : 'Project saved. Send failed.';
     const dialog = await createDialog(title, 'message', trigger);
-    const ready = result.source === 'simulated'
-        ? 'Simulated sequence ready'
-        : 'Timing sent to synchronizer';
-    dialog.body.append(element('p', 'oc-message', result.ready ? ready : result.error));
+    dialog.body.append(element('p', 'oc-message', result.ready ? 'Timing sent to synchronizer' : result.error));
 
     if (result.illumination) {
         dialog.body.append(element('p', 'oc-message', result.illumination));

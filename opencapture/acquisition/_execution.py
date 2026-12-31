@@ -12,12 +12,9 @@ from .camera import ResolvedCamera
 
 
 __all__ = [
-    'QUIESCENT',
     '_Camera',
     '_RunExecution',
 ]
-
-QUIESCENT = ('IDLE', 'ABORTED')
 
 
 @dataclass
@@ -67,6 +64,7 @@ class _Camera:
             stream = devices.open_camera(record)
             self.stream = stream
             identity = (self.slot, self.assignment.serial)
+
             if (stream.slot, stream.serial) != identity:
                 msg = f'Camera identity does not match {identity}.'
                 raise RuntimeError(msg)
@@ -89,6 +87,7 @@ class _Camera:
                 self.adapter.close()
             else:
                 session.__exit__(None, None, None)
+
             self.adapter = None
 
     def poll_frame(self, timeout):
@@ -104,9 +103,11 @@ class _Camera:
         if not done:
             if time.monotonic() >= self.read_deadline:
                 raise TimeoutError('Camera frame read is still pending.')
+            
             return None
 
         result, self.reading = self.reading, None
+
         return result.result()
 
 
@@ -170,6 +171,7 @@ class _RunExecution:
             if remaining <= 0:
                 msg = 'Synchronizer discovery or connection timed out.'
                 raise RuntimeError(msg)
+            
             wait([self.opening], timeout=min(remaining, 0.05))
 
         opening, self.opening = self.opening, None
@@ -206,23 +208,8 @@ class _RunExecution:
         return not run.stop_requested.is_set()
 
     def check_start_status(self):
-        run = self.run
-        controller = run.controller
-        previous = self.status
         status = self.observe()
-        aborting = status in ('ABORT_REQUESTED', 'ABORTING')
-        new_abort = status == 'ABORTED' and previous != 'ABORTED'
-
-        if aborting or new_abort:
-            run.abort_source = 'synchronizer'
-            self.terminal = new_abort
-            if new_abort:
-                self.terminal_drain_deadline = (
-                    time.monotonic() + controller.drain_timeout
-                )
-            return False
-
-        if status not in QUIESCENT:
+        if status != 'IDLE':
             raise RuntimeError(f'Unexpected status before start: {status}')
 
         return True
@@ -252,8 +239,10 @@ class _RunExecution:
             camera.drained = False
             arm = partial(camera.arm, self.devices, run.cancel_preparation)
             self.prepare_camera(camera, arm, 'arming')
+
             if run.stop_requested.is_set():
                 return
+            
             if getattr(camera.stream, 'requires_complete_sequence', False):
                 self.requires_complete_sequence = True
 
@@ -268,6 +257,7 @@ class _RunExecution:
         with run.controller.condition:
             if run.stop_requested.is_set():
                 return
+            
             self.start_ready = not software
             run.transition('Armed')
 
@@ -280,6 +270,7 @@ class _RunExecution:
             with run.controller.condition:
                 if run.stop_requested.is_set():
                     return
+                
                 self.start_ready = True
 
             self.devices.start()
@@ -288,6 +279,7 @@ class _RunExecution:
     def close_devices(self, devices):
         owned = [device for device in devices if device is not None]
         self.unclosed_devices = []
+
         if not owned:
             return []
 
@@ -296,6 +288,7 @@ class _RunExecution:
         for device in owned:
             if id(device) in self.close_futures:
                 continue
+
             self.close_futures[id(device)] = start_device_operation(
                 device.close,
                 'capture-device-cleanup',
@@ -313,12 +306,13 @@ class _RunExecution:
                 self.unclosed_devices.append(device)
                 name = getattr(device, 'slot', 'synchronizer')
                 errors.append(f'Device cleanup still pending for {name}.')
+                
                 continue
 
             del self.close_futures[id(device)]
             try:
                 status = future.result()
-                if device is self.devices and status in QUIESCENT:
+                if device is self.devices and status == 'IDLE':
                     self.status = status
                     self.terminal = True
             except Exception as error:
@@ -333,6 +327,7 @@ class _RunExecution:
             for camera in self.run.cameras
             if camera.stream is not None or camera.adapter is not None
         ]
+
         errors = self.close_devices([*cameras, self.devices])
         for message in errors:
             self.run.fault(message)
@@ -347,6 +342,7 @@ class _RunExecution:
             and not camera.arming
             and (camera.stream is not None or camera.adapter is not None)
         ]
+        
         for error in self.close_devices(drained):
             self.run.fault(error)
 
@@ -444,45 +440,32 @@ class _RunExecution:
     def observe_execution(self, frames_received=False):
         run = self.run
         controller = run.controller
-        previous = self.status
         try:
             status = self.observe()
         except Exception as error:
             run.fault(f'Cannot confirm synchronizer status: {error}')
             status = None
 
-        active = status in ('ARMING', 'RUNNING', 'DISARMING')
         start_requested = (
             self.software_start_sent or run.capture['start'] == 'physical'
         )
         short_run = self.start_ready and start_requested and frames_received
 
-        if not self.started and (active or short_run):
+        if not self.started and (status == 'RUNNING' or short_run):
             self.started = True
             if run.state == 'Armed':
                 run.transition('Acquiring')
 
-        # An ABORTED latch can outlive the previous run.
-        stale_abort = previous == status == 'ABORTED'
-        if stale_abort and not (self.started or self.stop_sent):
-            return
-
-        aborting = status in ('ABORT_REQUESTED', 'ABORTING', 'ABORTED')
-        if aborting and not self.stop_sent:
-            run.abort_source = run.abort_source or 'synchronizer'
-
-        stopped = self.stop_sent or run.abort_source == 'synchronizer'
-        execution_ended = self.started or stopped
-
-        if status == 'ABORTED' or (status == 'IDLE' and execution_ended):
+        execution_ended = self.started or self.stop_sent
+        if status == 'IDLE' and execution_ended:
             if self.terminal_drain_deadline is None:
                 grace = controller.drain_timeout
-                if status == 'IDLE' and not stopped:
-                    # OpenSync can finish while the last shutter is open.
+                if not self.stop_sent:
+                    # Synchronizer can finish while the last shutter is open.
                     grace += self.pending_exposure_seconds()
                 self.terminal_drain_deadline = time.monotonic() + grace
             self.terminal = True
-        elif status not in (None, 'IDLE') and not (active or aborting):
+        elif status not in (None, 'IDLE', 'RUNNING'):
             run.fault(f'Unexpected synchronizer status: {status}')
 
     def request_stop(self):
@@ -947,10 +930,9 @@ class _RunExecution:
                     run.fault(msg)
                     stopping = True
 
-            finishing = self.status == 'DISARMING' or run.abort_source
             if stopping and not self.stop_sent:
                 terminal_deadline = self.request_stop()
-            elif finishing:
+            elif run.abort_source:
                 disarm_deadline = now + controller.drain_timeout
                 if terminal_deadline is None:
                     terminal_deadline = disarm_deadline
@@ -969,8 +951,8 @@ class _RunExecution:
         if self.run.stop_requested.is_set():
             return
 
-        if self.observe() not in QUIESCENT:
-            msg = f'Synchronizer is not quiescent: {self.status}'
+        if self.observe() != 'IDLE':
+            msg = f'Synchronizer is not idle: {self.status}'
             raise RuntimeError(msg)
 
         try:

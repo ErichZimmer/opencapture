@@ -59,6 +59,7 @@ def _com_method(interface, index, *parameters):
     # The first COM argument is always the interface pointer.
     table = ct.cast(interface, ct.POINTER(ct.POINTER(_POINTER))).contents
     prototype = ct.WINFUNCTYPE(ct.c_long, _POINTER, *parameters)
+
     return prototype(table[index])
 
 
@@ -255,6 +256,7 @@ def windows_picker(
 
         show = _com_method(dialog, 3, wintypes.HWND)  # IModalWindow::Show
         result = show(dialog, owner)
+        
         if result & 0xFFFFFFFF == _ERROR_CANCELLED_HRESULT:
             return None
 

@@ -16,7 +16,7 @@ from ..adapters.synchronizer import SynchronizerOpenError
 from ..host import capture_host_lock
 from ..projects.folders import reserve_capture_project
 from ..validation import ProjectError, settings_changes
-from ._execution import QUIESCENT, _Camera, _RunExecution
+from ._execution import _Camera, _RunExecution
 from ._storage import _RunStorage, _timestamp
 from .camera import ResolvedCamera
 
@@ -27,7 +27,6 @@ __all__ = [
     'CameraStream',
     'CaptureDevices',
     'Frame',
-    'QUIESCENT',
     'RunSnapshot',
     'StreamEvent',
 ]
@@ -67,8 +66,7 @@ class CaptureDevices(Protocol):
         Returns
         -------
         str
-            Observed firmware state string (for example ``'IDLE'``,
-            ``'RUNNING'``, or ``'ABORTED'``).
+            Normalized synchronizer state (``'IDLE'`` or ``'RUNNING'``).
         """
         ...
 
@@ -193,7 +191,7 @@ class RunSnapshot:
         Most recently observed synchronizer firmware state.
     stop_requested : bool
         Whether an operator stop has been requested.
-    abort_source : {'operator', 'synchronizer'} or None
+    abort_source : {'operator'} or None
         Origin of an abort, if aborted.
     cameras : tuple of CameraCounts
         Per-camera counts in slot order.
@@ -424,7 +422,6 @@ class _Run:
 def _retry_pending_report(controller, run_id, pending):
     storage = pending.storage
     try:
-        storage.close_writer(terminate=True)
         storage.close_dataset()
         storage.persist_report()
     except Exception as error:
@@ -453,7 +450,6 @@ def _finish_deferred_cleanup(run):
         if errors:
             raise RuntimeError(' '.join(errors))
 
-    storage.close_writer(terminate=True)
     storage.discard_incomplete_buffer()
     if storage.buffer.count > 0:
         storage.save_buffered()
@@ -484,15 +480,12 @@ class AcquisitionController:
     lock_path : Path or str or None, optional
         Path to the cross-process capture-host lock file.
     capture_source : str, optional
-        Source label written to ``run.yaml`` (for example ``'hardware'`` or
-        ``'simulated'``).
+        Source label written to ``run.yaml`` (for example ``'hardware'``).
     start_timeout : float, optional
         Seconds allowed for device open, camera arming, and software-start
         evidence.
     drain_timeout : float, optional
         Seconds allowed for stream drain, trigger cutoff, and device close.
-    write_timeout : float, optional
-        Seconds allowed for each bounded metadata storage request.
     """
 
     def __init__(
@@ -504,7 +497,6 @@ class AcquisitionController:
         capture_source: str = 'unspecified',
         start_timeout: float = 5.0,
         drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
-        write_timeout: float = 5.0,
     ) -> None:
         self.roots = dict(roots)
         self.device_factory = device_factory
@@ -512,7 +504,6 @@ class AcquisitionController:
         self.host = capture_host_lock(lock_path)
         self.start_timeout = start_timeout
         self.drain_timeout = drain_timeout
-        self.write_timeout = write_timeout
 
         self.condition = threading.Condition()
         self._active = None
@@ -666,11 +657,7 @@ class AcquisitionController:
             if devices_closed:
                 storage.discard_incomplete_buffer()
 
-        can_flush = (
-            devices_closed
-            and not storage.writer_closing
-            and not execution.drain_deferred
-        )
+        can_flush = devices_closed and not execution.drain_deferred
         if can_flush and storage.buffer.count > 0:
             try:
                 storage.save_buffered()
@@ -685,7 +672,7 @@ class AcquisitionController:
         self._save_final_report(run)
 
         released = False
-        if devices_closed and storage.writer is None:
+        if devices_closed:
             try:
                 self.host.release()
                 released = True
