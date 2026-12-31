@@ -2,134 +2,131 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..dataset import RunDataset
-from .buffer import CaptureBuffer
 
 
 __all__ = [
-    '_RunStorage',
-    '_timestamp',
+    'check_buffer_capacity',
+    'close_dataset',
+    'discard_incomplete_buffer',
+    'persist_report',
+    'prepare_dataset',
+    'save_buffered_frames',
+    'stage_frame',
+    'timestamp',
 ]
 
 
-def _timestamp():
+def timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-class _RunStorage:
-    def __init__(self, run):
-        self.run = run
-        self.buffer = CaptureBuffer(camera.slot for camera in run.cameras)
-        self.discarded_frames = 0
+def prepare_dataset(run, roots, image_layout) -> bool:
+    try:
+        run.dataset = RunDataset(
+            run.plan,
+            roots,
+            image_layout,
+            initialize_images=False,
+        )
+    except Exception as error:
+        parent = Path(run.document['destination']['path'])
+        msg = f'Could not allocate run folder in {parent}: {error}'
+        raise RuntimeError(msg) from error
 
-        self.dataset = None
-        self.dataset_closed = False
+    run.publish()
 
-    def prepare(self, image_layout):
-        run = self.run
-        try:
-            self.dataset = RunDataset(
-                run.plan,
-                run.controller.roots,
-                image_layout,
-                initialize_images=False,
-            )
-        except Exception as error:
-            parent = Path(run.document['destination']['path'])
-            msg = f'Could not allocate run folder in {parent}: {error}'
-            raise RuntimeError(msg) from error
+    run.dataset.initialize_images()
+    run.dataset.write_yaml('experiment.yaml', run.document)
+    if run.stop_requested.is_set():
+        return False
 
-        run.controller._publish(run.snapshot())
+    run.dataset.write_yaml('run.yaml', run.report())
+    if run.stop_requested.is_set():
+        return False
 
-        self.dataset.initialize_images()
-        self.dataset.write_yaml('experiment.yaml', run.document)
-        if run.stop_requested.is_set():
-            return False
+    return True
 
-        self.dataset.write_yaml('run.yaml', run.report())
-        if run.stop_requested.is_set():
-            return False
 
+def check_buffer_capacity(run) -> None:
+    required = sum(
+        camera.stream.frame_size_bytes() * camera.expected
+        for camera in run.cameras
+    )
+    run.buffer.check_capacity(required)
+
+
+def stage_frame(run, camera, frame) -> None:
+    run.dataset.validate_pixels(camera.slot, frame.pixels)
+    run.buffer.append(camera.slot, camera.received, frame)
+
+
+def discard_incomplete_buffer(run) -> None:
+    if run.buffer.complete:
+        return
+    if run.capture['keep_incomplete_capture']:
+        return
+
+    run.discarded_frames += run.buffer.count
+    run.buffer.clear()
+
+
+def _confirm_buffered_camera(run, camera, frames) -> bool:
+    if run.buffer.complete:
         return True
 
-    def check_buffer_capacity(self, cameras):
-        required = sum(
-            camera.stream.frame_size_bytes() * camera.expected
-            for camera in cameras
-        )
-        self.buffer.check_capacity(required)
+    aligned = (
+        run.started
+        and run.terminal
+        and run.device_status == 'IDLE'
+        and camera.drained
+        and not camera.frame_fault
+        and camera.received == len(frames) == camera.expected
+    )
+    if not aligned:
+        return False
 
-    def stage_frame(self, camera, frame):
-        self.dataset.validate_pixels(camera.slot, frame.pixels)
-        self.buffer.append(camera.slot, camera.received, frame)
-
-    def discard_incomplete_buffer(self):
-        if self.buffer.complete:
-            return
-        if self.run.capture['keep_incomplete_capture']:
-            return
-
-        self.discarded_frames += self.buffer.count
-        self.buffer.clear()
-
-    def _confirm_buffered_camera(self, camera, frames):
-        if self.buffer.complete:
-            return True
-
-        run = self.run
-        execution = run.execution
-        aligned = (
-            execution.started
-            and execution.terminal
-            and execution.status == 'IDLE'
-            and camera.drained
-            and not camera.frame_fault
-            and camera.received == len(frames) == camera.expected
-        )
-        if not aligned:
+    for order, frame in frames.items():
+        offset, phase = divmod(order - 1, len(run.roles))
+        if frame.sample != offset + 1 or frame.role != run.roles[phase]:
             return False
+
+    return True
+
+
+def save_buffered_frames(run) -> None:
+    for camera in run.cameras:
+        frames = run.buffer.frames[camera.slot]
+        aligned = _confirm_buffered_camera(run, camera, frames)
 
         for order, frame in frames.items():
-            offset, phase = divmod(order - 1, len(run.roles))
-            if frame.sample != offset + 1 or frame.role != run.roles[phase]:
-                return False
+            if order <= camera.saved_through:
+                continue
 
-        return True
+            sample_index, phase = divmod(order - 1, len(run.roles))
+            sample = sample_index + 1
+            run.dataset.save_frame(
+                frame.pixels,
+                camera_slot=camera.slot,
+                acquisition_order=order,
+                sample=sample if aligned else None,
+                exposure_role=run.roles[phase] if aligned else None,
+                device_frame_id=frame.device_frame_id,
+                device_timestamp_ticks=frame.device_timestamp_ticks,
+            )
+            camera.saved_through = order
+            camera.saved += 1
 
-    def save_buffered(self):
-        run = self.run
-        buffer = self.buffer
+    run.buffer.clear()
 
-        for camera in run.cameras:
-            frames = buffer.frames[camera.slot]
-            aligned = self._confirm_buffered_camera(camera, frames)
 
-            for order, frame in frames.items():
-                if order <= camera.saved_through:
-                    continue
+def close_dataset(run) -> None:
+    if run.dataset is not None and not run.dataset_closed:
+        run.dataset.close()
+        run.dataset_closed = True
 
-                sample_index, phase = divmod(order - 1, len(run.roles))
-                sample = sample_index + 1
-                self.dataset.save_frame(
-                    frame.pixels,
-                    camera_slot=camera.slot,
-                    acquisition_order=order,
-                    sample=sample if aligned else None,
-                    exposure_role=run.roles[phase] if aligned else None,
-                    device_frame_id=frame.device_frame_id,
-                    device_timestamp_ticks=frame.device_timestamp_ticks,
-                )
-                camera.saved_through = order
-                camera.saved += 1
 
-        buffer.clear()
+def persist_report(run) -> None:
+    if run.dataset is None:
+        return
 
-    def close_dataset(self):
-        if self.dataset is not None and not self.dataset_closed:
-            self.dataset.close()
-            self.dataset_closed = True
-
-    def persist_report(self):
-        if self.dataset is None:
-            return
-
-        self.dataset.write_yaml('run.yaml', self.run.report())
+    run.dataset.write_yaml('run.yaml', run.report())

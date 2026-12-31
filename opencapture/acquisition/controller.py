@@ -15,8 +15,16 @@ from ..adapters.camera import (
 from ..adapters.synchronizer import SynchronizerOpenError
 from ..host import capture_host_lock
 from ..validation import ProjectError, settings_changes
-from ._execution import _Camera, _RunExecution
-from ._storage import _RunStorage, _timestamp
+from ._execution import _Camera, close_capture_devices, execute_capture
+from ._storage import (
+    close_dataset,
+    discard_incomplete_buffer,
+    persist_report,
+    prepare_dataset,
+    save_buffered_frames,
+    timestamp,
+)
+from .buffer import CaptureBuffer
 from .camera import ResolvedCamera
 
 
@@ -251,14 +259,16 @@ def _camera_counts(camera):
     )
 
 
-class _Run:
-    def __init__(self, run_id, plan, controller):
+class _CaptureRun:
+    def __init__(self, run_id, plan, *, capture_source, on_publish):
         self.run_id = run_id
         self.plan = plan
-        self.controller = controller
+        self.capture_source = capture_source
+        self.on_publish = on_publish
         self.document = plan.as_dict()
         self.capture = self.document['capture']
         self.roles = self.document['sequence']['frame_roles']
+        self.stop_on_frame_fault = self.capture['on_overtrigger'] == 'stop'
 
         self.cameras = [
             _Camera(ResolvedCamera.from_record(row))
@@ -268,7 +278,7 @@ class _Run:
         self.cancel_preparation = threading.Event()
 
         self.state = 'Preparing'
-        self.timestamps = {'Preparing': _timestamp()}
+        self.timestamps = {'Preparing': timestamp()}
         self.outcome = None
         self.faults = []
         self.abort_source = None
@@ -278,27 +288,39 @@ class _Run:
         self.matched = 0
         self.completed = 0
 
-        self.execution = _RunExecution(self)
-        self.storage = _RunStorage(self)
+        self.devices = None
+        self.opening = None
+        self.source_quiet = False
+        self.apply_log = []
+        self.diagnostics = {}
+        self.first_status = None
+        self.device_status = None
+        self.start_ready = False
+        self.started = False
+        self.stop_sent = False
+        self.terminal = False
+        self.requires_complete_sequence = False
+        self.software_start_sent = False
+        self.terminal_drain_deadline = None
+
+        self.buffer = CaptureBuffer(camera.slot for camera in self.cameras)
+        self.discarded_frames = 0
+        self.dataset = None
+        self.dataset_closed = False
+
+    def publish(self):
+        self.on_publish(self.snapshot())
 
     def update_matched(self):
         received = min((camera.received for camera in self.cameras), default=0)
         self.matched = min(self.match_through, received // len(self.roles))
 
-    def acquire(self, image_layout):
-        if not self.storage.prepare(image_layout):
-            return
-
-        self.execution.execute()
-
     def snapshot(self):
-        storage = self.storage
-        execution = self.execution
-        folder = str(storage.dataset.folder) if storage.dataset else None
+        folder = str(self.dataset.folder) if self.dataset else None
         completed = self.completed
         if (
             self.state != 'Finalized'
-            and not execution.requires_complete_sequence
+            and not self.requires_complete_sequence
         ):
             completed = self.matched
 
@@ -309,49 +331,47 @@ class _Run:
             completed,
             self.capture['samples'],
             folder,
-            execution.status,
+            self.device_status,
             self.stop_requested.is_set(),
             self.abort_source,
             tuple(_camera_counts(camera) for camera in self.cameras),
             tuple(self.faults),
-            execution.terminal,
-            storage.buffer.count,
-            storage.discarded_frames,
+            self.terminal,
+            self.buffer.count,
+            self.discarded_frames,
         )
 
     def report(self):
         snapshot = self.snapshot()
-        execution = self.execution
-        storage = self.storage
         return {
             'schema_version': 1,
             'run_id': self.run_id,
-            'capture_source': self.controller.capture_source,
-            'synchronizer_apply': execution.apply_log,
-            'camera_diagnostics': execution.diagnostics,
+            'capture_source': self.capture_source,
+            'synchronizer_apply': self.apply_log,
+            'camera_diagnostics': self.diagnostics,
             'state': self.state,
             'outcome': self.outcome,
             'completed_samples': self.completed,
             'samples': snapshot.samples,
             'cameras': {item.slot: asdict(item) for item in snapshot.cameras},
             'timestamps': self.timestamps.copy(),
-            'started': execution.started,
-            'first_device_status': execution.first_status,
-            'last_device_status': execution.status,
-            'terminal_confirmed': execution.terminal,
+            'started': self.started,
+            'first_device_status': self.first_status,
+            'last_device_status': self.device_status,
+            'terminal_confirmed': self.terminal,
             'stop_requested': self.stop_requested.is_set(),
             'abort_source': self.abort_source,
             'faults': self.faults.copy(),
             'experiment': 'experiment.yaml',
             'frame_index': 'frames.csv',
             'buffer_in_ram': True,
-            'discarded_frames': storage.discarded_frames,
+            'discarded_frames': self.discarded_frames,
         }
 
     def transition(self, state):
         self.state = state
-        self.timestamps[state] = _timestamp()
-        self.controller._publish(self.snapshot())
+        self.timestamps[state] = timestamp()
+        self.publish()
 
     def fault(self, message, *, stop=True):
         if message not in self.faults:
@@ -359,8 +379,6 @@ class _Run:
         self.stop_needed |= stop
 
     def finalize(self):
-        storage = self.storage
-        execution = self.execution
         self.update_matched()
 
         if self.stop_requested.is_set():
@@ -368,7 +386,7 @@ class _Run:
 
         if not self.abort_source:
             for camera in self.cameras:
-                stored = len(storage.buffer.frames[camera.slot])
+                stored = len(self.buffer.frames[camera.slot])
                 mismatch = (
                     camera.received != camera.expected
                     or stored != camera.expected
@@ -389,19 +407,15 @@ class _Run:
             self.outcome = 'failure'
         elif self.abort_source:
             self.outcome = 'abort'
-        elif (
-            execution.started
-            and execution.terminal
-            and execution.status == 'IDLE'
-        ):
+        elif self.started and self.terminal and self.device_status == 'IDLE':
             self.outcome = 'success'
         else:
             self.fault('Synchronizer completion was not confirmed.')
             self.outcome = 'failure'
 
-        storage.buffer.complete = self.outcome == 'success'
+        self.buffer.complete = self.outcome == 'success'
         self.state = 'Finalized'
-        self.timestamps[self.state] = _timestamp()
+        self.timestamps[self.state] = timestamp()
 
 
 class AcquisitionController:
@@ -506,7 +520,12 @@ class AcquisitionController:
             if self._active is not None:
                 raise ProjectError('The capture host is busy.', 409)
 
-            run = _Run(run_id, plan, self)
+            run = _CaptureRun(
+                run_id,
+                plan,
+                capture_source=self.capture_source,
+                on_publish=self._publish,
+            )
             if not run.capture['save_tiffs']:
                 msg = 'Enable Save TIFFs to run a recorded capture.'
                 raise ProjectError(msg)
@@ -554,7 +573,14 @@ class AcquisitionController:
                 return
 
         try:
-            run.acquire(image_layout)
+            if prepare_dataset(run, self.roots, image_layout):
+                execute_capture(
+                    run,
+                    device_factory=self.device_factory,
+                    start_timeout=self.start_timeout,
+                    drain_timeout=self.drain_timeout,
+                    condition=self.condition,
+                )
         except SynchronizerOpenError as error:
             run.fault(str(error))
             try:
@@ -567,36 +593,33 @@ class AcquisitionController:
             self._finalize_worker(run)
 
     def _finalize_worker(self, run):
-        execution = run.execution
-        storage = run.storage
-
         try:
             if run.state != 'Draining':
                 run.transition('Draining')
 
-            execution.close_capture_devices()
+            close_capture_devices(run, self.drain_timeout)
 
             with self.condition:
                 run.finalize()
-                storage.discard_incomplete_buffer()
+                discard_incomplete_buffer(run)
 
-            if storage.buffer.count > 0:
+            if run.buffer.count > 0:
                 try:
-                    storage.save_buffered()
+                    save_buffered_frames(run)
                 except Exception as error:
                     run.fault(f'Could not save buffered TIFFs: {error}')
                     run.outcome = 'failure'
-                    storage.buffer.clear()
+                    run.buffer.clear()
 
-            storage.close_dataset()
+            close_dataset(run)
             self._save_final_report(run)
         except Exception as error:
             run.fault(str(error) or type(error).__name__)
             if run.state != 'Finalized':
                 with self.condition:
                     run.finalize()
-            storage.buffer.clear()
-            storage.close_dataset()
+            run.buffer.clear()
+            close_dataset(run)
             self._save_final_report(run)
         finally:
             try:
@@ -612,7 +635,7 @@ class AcquisitionController:
 
     def _save_final_report(self, run):
         try:
-            run.storage.persist_report()
+            persist_report(run)
         except Exception as error:
             run.fault(f'Could not finalize dataset: {error}')
             run.outcome = 'failure'
