@@ -32,7 +32,6 @@ from ._records import (
     camera_files,
     check_project_manifest,
     contained_path,
-    decode_record,
     new_camera_file,
     read_record,
     valid_folder_id,
@@ -287,30 +286,17 @@ class ProjectStore:
             raise ProjectError(msg)
 
         manifest = contained_path(folder, 'project.json')
-        with manifest.open('rb') as source:
-            original = source.read(MAX_RECORD_BYTES + 1)
-        project = decode_record(original, manifest.name)
+        project = read_record(manifest)
         check_project_manifest(project, identifier)
 
-        # Keep the identity record available for a retry after a locked file.
-        for child in folder.iterdir():
-            if child == manifest:
-                continue
-            if child.is_symlink() or not child.is_dir():
-                child.unlink()
-            elif child.resolve() != child:
-                # Remove a Windows junction without entering its target.
-                child.rmdir()
-            else:
-                shutil.rmtree(child)
-
-        manifest.unlink()
         try:
-            folder.rmdir()
-        except OSError:
-            with manifest.open('xb') as target:
-                target.write(original)
-            raise
+            shutil.rmtree(folder)
+        except OSError as error:
+            msg = (
+                f'Could not delete {folder}: {error}. '
+                'Close any open files or folders inside it and try again.'
+            )
+            raise ProjectError(msg) from error
 
     def remove(self, body: dict, busy_projects) -> dict:
         ids, remove_data, paths = _validate_remove_request(body)
