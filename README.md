@@ -8,7 +8,7 @@ OpenCapture is open-source laboratory acquisition software for Particle Image Ve
 
 OpenCapture provides a unified capture host for preparing, validating, and executing finite multi-camera image acquisitions. Experiments can be configured interactively in the browser workspace or executed reproducibly from versioned experiment YAML files; both entry points share the same Python acquisition service, validation rules, and dataset writer.
 
-Each project stores equipment assignments, per-camera settings (`devices/<slot>.json`), calibration sets, and acquired image runs together, while a shared profile library enables reuse of camera, synchronizer, and laser definitions across projects. A built-in simulation mode (`--demo` / `--simulate`) allows full workflow testing without connected laboratory hardware.
+Each project stores equipment assignments, per-camera settings (`devices/<slot>.json`), calibration sets, and acquired image runs together, while a shared profile library enables reuse of camera, synchronizer, and laser definitions across projects. Bundled sample projects allow offline inspection of the workspace, timing visualizer, and YAML validation without connected laboratory hardware.
 
 ## Capabilities
 
@@ -35,7 +35,7 @@ Camera acquisition uses the GenICam/GenTL supporting additional USB3 Vision and 
 ### Requirements
 
 - Python `>= 3.11`
-- A 64-bit vendor GenTL SDK (e.g., Basler pylon) for physical camera acquisition (not required for `--demo` / `--simulate` mode)
+- A 64-bit vendor GenTL SDK (e.g., Basler pylon) for physical camera acquisition (not required for offline workspace inspection or YAML validation)
 
 ### Install from source
 
@@ -72,8 +72,7 @@ opencapture install-cti <vendor> path/to/producer.cti
 Launch the local browser workspace:
 
 ```sh
-opencapture                 # hardware mode
-opencapture serve --demo    # simulated equipment mode
+opencapture
 ```
 
 Verify connected devices and run reproducible YAML captures from the CLI:
@@ -82,10 +81,9 @@ Verify connected devices and run reproducible YAML captures from the CLI:
 opencapture devices
 opencapture validate experiment.yaml --projects /path/to/projects
 opencapture run experiment.yaml --projects /path/to/projects
-opencapture run experiment.yaml --simulate --projects /path/to/projects
 ```
 
-To try a bundled sample project (`jet-experiment` or `wake-experiment`), locate `opencapture/samples/` in your Python environment, copy a sample folder to a writable directory, start `opencapture serve --demo`, and open it via **Projects → Load Project…**.
+To try a bundled sample project (`jet-experiment` or `wake-experiment`), locate `opencapture/samples/` in your Python environment, copy a sample folder to a writable directory, start `opencapture`, and open it via **Projects → Load Project…**.
 
 ```sh
 python -c "from pathlib import Path; import opencapture; print(Path(opencapture.__file__).parent / 'samples')"
