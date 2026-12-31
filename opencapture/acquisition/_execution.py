@@ -1,5 +1,5 @@
 import time
-from concurrent.futures import Future, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
 
@@ -35,6 +35,7 @@ class _Camera:
     frames_ended: bool = False
     arming: Future | None = None
     cutoff: Future | None = None
+    reader: ThreadPoolExecutor | None = None
     reading: Future | None = None
     read_deadline: float | None = None
     finish_requested: bool = False
@@ -79,6 +80,10 @@ class _Camera:
                 self.drained = True
 
     def close(self):
+        if self.reader is not None:
+            self.reader.shutdown()
+            self.reader = None
+
         if self.stream is not None:
             self.stream.close()
             self.stream = None
@@ -89,7 +94,12 @@ class _Camera:
 
     def poll_frame(self, timeout):
         if self.reading is None:
-            self.reading = self.stream.begin_read()
+            if self.reader is None:
+                self.reader = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix=self.slot,
+                )
+            self.reading = self.reader.submit(self.stream.read)
             self.read_deadline = time.monotonic() + timeout
 
         done, _ = wait([self.reading], timeout=0.001)

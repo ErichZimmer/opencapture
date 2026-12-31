@@ -109,9 +109,8 @@ def _build_pattern_pixels(slot, sample, order, bits, gain, binned, region):
 
 class FakeCamera(CameraStream):
     def __init__(self, sync: 'FakeDevices', camera: dict) -> None:
+        super().__init__(camera['alias'], camera['serial'])
         self.sync = sync
-        self.slot = camera['alias']
-        self.serial = camera['serial']
         self.bits = int(camera['pixel_format'].removeprefix('Mono'))
         self.binned = camera.get('sensor_binning', False)
 

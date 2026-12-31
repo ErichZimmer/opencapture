@@ -1,6 +1,5 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
-from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -124,9 +123,6 @@ class CameraStream(ABC):
     requires_complete_sequence : bool
         ``True`` when frame identity is confirmed only after comparing final
         sequence counts.
-    identifies_trigger_edges : bool
-        ``True`` when the stream can identify each common hardware trigger
-        edge for multi-camera calibration.
     diagnostics : dict or None
         Optional per-stream diagnostics dictionary recorded in the run report.
     """
@@ -134,8 +130,24 @@ class CameraStream(ABC):
     slot: str
     serial: str
     requires_complete_sequence: bool = False
-    identifies_trigger_edges: bool = False
     diagnostics: dict | None = None
+
+    def __init__(self, slot: str, serial: str) -> None:
+        self.slot = slot
+        self.serial = serial
+
+    @property
+    def identifies_trigger_edges(self) -> bool:
+        """
+        Whether the stream can identify each common hardware trigger edge.
+
+        Returns
+        -------
+        bool
+            ``True`` when each common trigger edge can be identified for
+            multi-camera calibration, ``False`` otherwise.
+        """
+        return False
 
     @abstractmethod
     def arm(self) -> None:
@@ -218,27 +230,6 @@ class CameraStream(ABC):
             unsupported.
         """
         return None
-
-    def begin_read(self) -> Future:
-        """
-        Start one asynchronous frame read and return its ``Future``.
-
-        Subclasses whose SDK read calls can block should override this to
-        execute ``read()`` on a worker thread.
-
-        Returns
-        -------
-        concurrent.futures.Future
-            Future resolving to the next ``Frame``, ``StreamEvent``, or
-            ``None``.
-        """
-        future: Future = Future()
-        try:
-            future.set_result(self.read())
-        except Exception as error:
-            future.set_exception(error)
-
-        return future
 
     def stop_accepting_triggers(self) -> None:
         """
