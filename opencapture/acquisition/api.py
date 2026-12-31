@@ -101,7 +101,6 @@ class ProjectRun:
             snapshot = self.snapshot()
 
         result = asdict(snapshot)
-        first_image = result.pop('first_image')
         saved = any(camera.saved for camera in snapshot.cameras)
 
         if saved:
@@ -109,9 +108,6 @@ class ProjectRun:
             result['image_folder'] = (
                 folder.relative_to(self.project_folder).as_posix()
             )
-            if first_image and Path(first_image).is_relative_to(folder):
-                relative = Path(first_image).relative_to(self.project_folder)
-                result['image'] = relative.as_posix()
 
         return result
 

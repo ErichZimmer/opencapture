@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections import deque
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,31 +15,30 @@ __all__ = [
     'DesktopPicker',
 ]
 
-_MAX_CANCELLED_TOKENS = 256
 _PICKER_TIMEOUT_SECONDS = 600
 
 
 @dataclass(slots=True)
 class _PickerJob:
+    token: str
     process: subprocess.Popen
     output: object
-    timer: threading.Timer
     purpose: str
+    started_at: float
 
 
 @dataclass(slots=True)
 class _SelectedFile:
+    token: str
     path: str
-    timer: threading.Timer
+    saved_at: float
 
 
 class DesktopPicker:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.jobs: dict[str, _PickerJob] = {}
-        self.files: dict[str, _SelectedFile] = {}
-        # A tab may send cancellation before a slow initial path resolves.
-        self.cancelled: deque[str] = deque(maxlen=_MAX_CANCELLED_TOKENS)
+        self.active: _PickerJob | None = None
+        self.selected: _SelectedFile | None = None
 
     @staticmethod
     def _launch_picker(initial, output, title, *, select_file=False):
@@ -67,18 +66,44 @@ class DesktopPicker:
             stderr=subprocess.DEVNULL,
         )
 
+    @staticmethod
+    def _close_job(job: _PickerJob) -> None:
+        with job.output:
+            if job.process.poll() is None:
+                job.process.kill()
+
+            job.process.wait()
+
+    def _expire(self) -> None:
+        now = time.monotonic()
+        if (
+            self.active is not None
+            and now - self.active.started_at >= _PICKER_TIMEOUT_SECONDS
+        ):
+            self._close_job(self.active)
+            self.active = None
+
+        if (
+            self.selected is not None
+            and now - self.selected.saved_at >= _PICKER_TIMEOUT_SECONDS
+        ):
+            self.selected = None
+
     def start(self, initial, token: str, purpose: str = 'parent') -> str:
         with self.lock:
-            if token in self.cancelled:
-                msg = 'The desktop folder picker has closed.'
-                raise ProjectError(msg, 410)
+            self._expire()
 
-            if token in self.jobs or token in self.files:
+            if self.active is not None and self.active.token == token:
+                return token
+            if self.selected is not None and self.selected.token == token:
                 return token
 
-            if any(job.process.poll() is None for job in self.jobs.values()):
-                msg = 'A picker is already open on the capture host.'
-                raise ProjectError(msg, 409)
+            if self.active is not None:
+                if self.active.process.poll() is None:
+                    msg = 'A picker is already open on the capture host.'
+                    raise ProjectError(msg, 409)
+                self._close_job(self.active)
+                self.active = None
 
             # A long Unicode path can exceed a Windows anonymous pipe buffer.
             output = tempfile.TemporaryFile()
@@ -101,87 +126,74 @@ class DesktopPicker:
                 output.close()
                 raise
 
-            timer = threading.Timer(
-                _PICKER_TIMEOUT_SECONDS,
-                self.cancel,
-                args=(token,),
-            )
-            timer.daemon = True
-            self.jobs[token] = _PickerJob(
+            self.active = _PickerJob(
+                token=token,
                 process=process,
                 output=output,
-                timer=timer,
                 purpose=purpose,
+                started_at=time.monotonic(),
             )
-            timer.start()
-
             return token
 
     def result(self, token: str) -> dict:
         with self.lock:
-            if token in self.files:
-                selection = self.files[token]
+            self._expire()
+
+            if self.selected is not None and self.selected.token == token:
                 return {
                     'pending': False,
-                    'path': selection.path,
+                    'path': self.selected.path,
                     'purpose': 'adapter',
                 }
 
-            job = self.jobs.get(token)
-            if job is None:
+            job = self.active
+            if job is None or job.token != token:
                 raise ProjectError('The desktop picker has closed.', 410)
 
             code = job.process.poll()
             if code is None:
                 return {'pending': True}
 
-            del self.jobs[token]
+            self.active = None
+            with job.output:
+                if code:
+                    msg = 'The desktop picker exited without a result.'
+                    raise OSError(msg)
 
-            try:
-                with job.output:
-                    if code:
-                        msg = 'The desktop picker exited without a result.'
-                        raise OSError(msg)
+                job.output.seek(0)
+                selected = json.load(job.output)
 
-                    job.output.seek(0)
-                    selected = json.load(job.output)
+            if job.purpose == 'adapter' and selected:
+                self.selected = _SelectedFile(
+                    token=token,
+                    path=selected,
+                    saved_at=time.monotonic(),
+                )
 
-                if job.purpose == 'adapter' and selected:
-                    self.files[token] = _SelectedFile(selected, job.timer)
-
-                return {
-                    'pending': False,
-                    'path': selected,
-                    'purpose': job.purpose,
-                }
-            finally:
-                if token not in self.files:
-                    job.timer.cancel()
+            return {
+                'pending': False,
+                'path': selected,
+                'purpose': job.purpose,
+            }
 
     def selected_file(self, token: str) -> str:
         with self.lock:
-            selection = (
-                self.files.get(token) if isinstance(token, str) else None
-            )
-            if selection is None:
+            self._expire()
+
+            if (
+                not isinstance(token, str)
+                or self.selected is None
+                or self.selected.token != token
+            ):
                 raise ProjectError('Choose an adapter file with Browse.', 410)
 
-            return selection.path
+            return self.selected.path
 
     def cancel(self, token: str) -> None:
         with self.lock:
-            self.cancelled.append(token)
-            selection = self.files.pop(token, None)
-            if selection is not None:
-                selection.timer.cancel()
+            if self.selected is not None and self.selected.token == token:
+                self.selected = None
 
-            job = self.jobs.pop(token, None)
-            if job is None:
-                return
-
-            job.timer.cancel()
-            with job.output:
-                if job.process.poll() is None:
-                    job.process.kill()
-                    
-                job.process.wait()
+            if self.active is not None and self.active.token == token:
+                self._close_job(self.active)
+                self.active = None

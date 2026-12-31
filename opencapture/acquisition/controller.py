@@ -206,8 +206,6 @@ class RunSnapshot:
         Ordered diagnostic messages for faults observed during the run.
     terminal_confirmed : bool
         Whether the synchronizer reached a confirmed idle state.
-    first_image : str or None
-        Path to the first confirmed saved TIFF image, if any.
     buffered_frames : int, optional
         Frames currently held in RAM before flushing to disk.
     discarded_frames : int, optional
@@ -226,7 +224,6 @@ class RunSnapshot:
     cameras: tuple[CameraCounts, ...]
     faults: tuple[str, ...]
     terminal_confirmed: bool
-    first_image: str | None
     buffered_frames: int = 0
     discarded_frames: int = 0
 
@@ -318,7 +315,6 @@ class _Run:
             tuple(_camera_counts(camera) for camera in self.cameras),
             tuple(self.faults),
             execution.terminal,
-            storage.first_image,
             storage.buffer.count,
             storage.discarded_frames,
         )

@@ -865,7 +865,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         self.assertEqual(finalized['completed_samples'], 4)
         self.assertEqual(finalized['cameras'][0]['saved'], 8)
         self.assertIn('image_folder', finalized)
-        self.assertIn('image', finalized)
+        self.assertNotIn('image', finalized)
 
         run_dir = Path(finalized['output_directory'])
         self.assertRegex(run_dir.name, r'^run_\d{6}_\d{6}(?:_\d+)?$')
@@ -909,7 +909,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
 
         first_row = rows[0]
         first_disk_tiff = run_dir / first_row['path']
-        image_rel = finalized['image']
+        image_rel = f"{image_folder}/{first_row['path']}"
 
         preview_by_path = self.client.get(
             f'/api/projects/{project_id}/file',

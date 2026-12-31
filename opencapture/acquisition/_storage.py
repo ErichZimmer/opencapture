@@ -23,7 +23,6 @@ class _RunStorage:
 
         self.dataset = None
         self.dataset_closed = False
-        self.first_image = None
 
     def prepare(self, image_layout):
         run = self.run
@@ -110,7 +109,7 @@ class _RunStorage:
 
                 sample_index, phase = divmod(order - 1, len(run.roles))
                 sample = sample_index + 1
-                path = self.dataset.save_frame(
+                self.dataset.save_frame(
                     frame.pixels,
                     camera_slot=camera.slot,
                     acquisition_order=order,
@@ -121,8 +120,6 @@ class _RunStorage:
                 )
                 camera.saved_through = order
                 camera.saved += 1
-                if self.first_image is None:
-                    self.first_image = str(path)
 
         buffer.clear()
 

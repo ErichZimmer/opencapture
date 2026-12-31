@@ -835,7 +835,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                 self.assertTrue(final.terminal_confirmed)
                 self.assertEqual(final.faults, ())
                 self.assertEqual(final.buffered_frames, 0)
-                self.assertIsNotNone(final.first_image)
 
                 counts = final.cameras[0]
                 self.assertIsInstance(counts, CameraCounts)
@@ -1010,7 +1009,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
             cameras=(counts,),
             faults=(),
             terminal_confirmed=True,
-            first_image=None,
             buffered_frames=0,
             discarded_frames=0,
         )
