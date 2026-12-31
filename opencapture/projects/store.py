@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -54,9 +55,7 @@ from .assignments import (
 from .folders import (
     host_directory,
     outside_state,
-    project_capture_lock,
     project_parent,
-    reserve_capture_project,
     safe_child,
 )
 
@@ -202,7 +201,8 @@ class ProjectStore:
         self.inventory = inventory
 
         self.root = outside_state(root, self.state_root)
-        self.lock = self.state.project_registry_lock()
+        self.state.ensure_project_locations()
+        self.lock = threading.RLock()
 
     def _registered_folder(self, identifier, entry):
         folder = outside_state(entry['path'], self.state_root)
@@ -330,19 +330,17 @@ class ProjectStore:
                         )
                         raise ProjectError(msg)
 
-                    capture_lock = project_capture_lock(entry['path'])
-                    with reserve_capture_project(capture_lock):
-                        if remove_data:
-                            self._delete_directory(
-                                identifier,
-                                entry,
-                                locations,
-                            )
-                            folder_deleted = True
+                    if remove_data:
+                        self._delete_directory(
+                            identifier,
+                            entry,
+                            locations,
+                        )
+                        folder_deleted = True
 
-                        remaining = locations.copy()
-                        del remaining[identifier]
-                        self.state.save_project_locations(remaining)
+                    remaining = locations.copy()
+                    del remaining[identifier]
+                    self.state.save_project_locations(remaining)
                 except (OSError, ProjectError) as error:
                     message = str(error)
                     if folder_deleted:

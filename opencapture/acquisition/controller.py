@@ -14,7 +14,6 @@ from ..adapters.camera import (
 )
 from ..adapters.synchronizer import SynchronizerOpenError
 from ..host import capture_host_lock
-from ..projects.folders import reserve_capture_project
 from ..validation import ProjectError, settings_changes
 from ._execution import _Camera, _RunExecution
 from ._storage import _RunStorage, _timestamp
@@ -448,7 +447,6 @@ class AcquisitionController:
         self.condition = threading.Condition()
         self._active = None
         self._snapshots = {}
-        self._project_locks = {}
 
     def _publish(self, snapshot):
         with self.condition:
@@ -458,13 +456,6 @@ class AcquisitionController:
                 and self._active.stop_requested.is_set()
             ):
                 snapshot = replace(snapshot, stop_requested=True)
-
-            stale_lock = (
-                not snapshot.uses_project
-                and snapshot.run_id in self._project_locks
-            )
-            if stale_lock:
-                self._project_locks.pop(snapshot.run_id).release()
 
             if self._snapshots.get(snapshot.run_id) != snapshot:
                 self._snapshots[snapshot.run_id] = snapshot
@@ -476,7 +467,6 @@ class AcquisitionController:
         plan,
         *,
         image_layout: str | None = None,
-        project_lock=None,
     ) -> RunSnapshot:
         """
         Start a finite acquisition run or return the existing snapshot.
@@ -489,8 +479,6 @@ class AcquisitionController:
             Validated, frozen experiment capture plan.
         image_layout : {'Per camera', 'Single folder'} or None, optional
             Override the TIFF output directory layout from ``plan``.
-        project_lock : FileLock or None, optional
-            Per-project lock held until the run stops using project files.
 
         Returns
         -------
@@ -535,10 +523,6 @@ class AcquisitionController:
 
             try:
                 self.host.acquire()
-                if project_lock is not None:
-                    reserve_capture_project(project_lock)
-                    self._project_locks[run_id] = project_lock
-
                 self._active = run
                 self._publish(initial)
                 worker.start()
@@ -549,8 +533,6 @@ class AcquisitionController:
                 if worker.ident is None:
                     self._active = None
                     self._snapshots.pop(run_id, None)
-                    if run_id in self._project_locks:
-                        self._project_locks.pop(run_id).release()
                     self.host.release()
                 else:
                     run.cancel_preparation.set()

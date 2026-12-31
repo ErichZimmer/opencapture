@@ -32,16 +32,10 @@ opens physical devices only when you explicitly scan hardware, verify a camera
 assignment, trigger a calibration preview, send timing to the synchronizer, or
 start a capture.
 
-Because both the browser server and the CLI share the same capture host, three
-lock files prevent conflicting access:
-
-* ``opencapture-acquisition.lock`` (OS temp directory, or
-  ``OPENCAPTURE_HOST_LOCK``) allows one discovery, calibration, or acquisition
-  session to control physical devices at a time.
-* ``opencapture-project-<hash>.lock`` blocks concurrent capture or deletion on
-  an active project folder.
-* ``~/.opencapture/projects/locks/registry.lock`` guards updates to the
-  project list.
+Because both the browser server and the CLI share the same capture host,
+``opencapture-acquisition.lock`` (in the OS temp directory, or
+``OPENCAPTURE_HOST_LOCK``) allows only one discovery, calibration, or
+acquisition session to control physical devices at a time.
 
 Profiles vs. adapters
 ---------------------

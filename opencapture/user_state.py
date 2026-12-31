@@ -3,7 +3,7 @@ import logging
 import os
 import re
 import stat
-import tempfile
+import threading
 from pathlib import Path
 
 from .profiles.definitions import PROFILE_CATEGORIES
@@ -16,7 +16,6 @@ from .projects._records import (
     write_bytes,
     write_record,
 )
-from .projects.folders import storage_lock
 from .validation import ADAPTER_ID, ProjectError
 
 
@@ -96,10 +95,6 @@ def state_path(root: Path, relative_file: str) -> Path:
 def file_digest(path: Path) -> str:
     regular_file(path)
     with path.open('rb') as source:
-        # Windows prevents a read across the locked byte even in an empty file.
-        if os.fstat(source.fileno()).st_size == 0:
-            return hashlib.sha256(b'').hexdigest()
-
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
@@ -281,7 +276,7 @@ class UserState:
     Integrity-checked local app-data store for profiles, adapters, and index.
 
     Tracks every managed file beneath ``root`` in a SHA-256 manifest,
-    serializes updates with an external file lock, and recovers journaled
+    serializes updates with an in-process lock, and recovers journaled
     staged or retired files after an interrupted write.
 
     Parameters
@@ -324,15 +319,7 @@ class UserState:
             PROFILES_MANIFEST if profiles_only else MANIFEST
         )
         self.staging_dir = None if profiles_only else self.root.parent
-
-        # Keep the lock outside the hashed tree so manifest replacement is
-        # atomic without creating an unindexed file inside self.root.
-        target = os.path.normcase(str(self.root / self.manifest_name))
-        lock_key = hashlib.sha256(os.fsencode(target)).hexdigest()
-        lock_path = (
-            Path(tempfile.gettempdir()) / f'opencapture-state-{lock_key}.lock'
-        )
-        self.lock = storage_lock(lock_path)
+        self.lock = threading.RLock()
 
         if not initialize:
             return
@@ -453,34 +440,24 @@ class UserState:
             staging_dir=self.staging_dir,
         )
 
-    def project_registry_lock(self):
+    def ensure_project_locations(self) -> None:
         directory = state_path(self.root, 'projects')
-        locks = state_path(self.root, 'projects/locks')
-        lock_file = 'projects/locks/registry.lock'
         locations = 'projects/locations.json'
-        seed_files = ((lock_file, b''), (locations, b'{}\n'))
 
         with self.lock:
             manifest = self.manifest_for_update()
+            if locations in manifest['files']:
+                return
+
             directory.mkdir(exist_ok=True)
-            locks.mkdir(exist_ok=True)
-            added = []
+            path = state_path(self.root, locations)
             try:
-                for name, contents in seed_files:
-                    if name in manifest['files']:
-                        continue
-                    with state_path(self.root, name).open('xb') as target:
-                        added.append(name)
-                        target.write(contents)
-
-                if added:
-                    self.update_manifest(manifest, added=added)
+                with path.open('xb') as target:
+                    target.write(b'{}\n')
+                self.update_manifest(manifest, added=(locations,))
             except (OSError, ProjectError):
-                for name in added:
-                    state_path(self.root, name).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
                 raise
-
-        return storage_lock(state_path(self.root, lock_file), persistent=True)
 
     def project_locations(self) -> dict:
         file = 'projects/locations.json'

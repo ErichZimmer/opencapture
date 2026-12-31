@@ -1,11 +1,7 @@
-import hashlib
 import json
 import os
 import re
-import tempfile
 from pathlib import Path, PureWindowsPath
-
-from filelock import FileLock, Timeout
 
 from ..validation import ProjectError
 
@@ -18,12 +14,9 @@ __all__ = [
     'folder_part',
     'host_directory',
     'outside_state',
-    'project_capture_lock',
     'project_parent',
-    'reserve_capture_project',
     'resolve_selection',
     'safe_child',
-    'storage_lock',
 ]
 
 _INVALID_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -165,36 +158,6 @@ def capture_destination(roots: dict, root_id: str, relative: str) -> Path:
         raise ProjectError('Choose an existing capture folder.')
 
     return outside_state(folder, state)
-
-
-def storage_lock(
-    path: Path,
-    *,
-    persistent: bool = False,
-    thread_local: bool = True,
-) -> FileLock:
-    # Keep the Windows lock file in place across unlocks so a concurrently
-    # starting instance never resolves a delete-pending name.
-    return FileLock(
-        path,
-        timeout=5,
-        thread_local=thread_local,
-        preserve_lock_file=persistent or os.name == 'nt',
-    )
-
-
-def project_capture_lock(folder) -> FileLock:
-    key = hashlib.sha256(os.fsencode(os.path.normcase(folder))).hexdigest()
-    path = Path(tempfile.gettempdir()) / f'opencapture-project-{key}.lock'
-    return storage_lock(path, thread_local=False)
-
-
-def reserve_capture_project(lock: FileLock):
-    try:
-        return lock.acquire(timeout=0)
-    except Timeout as error:
-        msg = 'Finish the capture, frame review or cleanup first.'
-        raise ProjectError(msg, 409) from error
 
 
 def _is_project_manifest(manifest):

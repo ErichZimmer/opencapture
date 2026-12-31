@@ -3,7 +3,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 
 from filelock import Timeout
@@ -19,7 +19,7 @@ from ..experiment import (
 from ..host import capture_host_lock
 from ..projects._records import write_record
 from ..projects.assignments import project_catalog
-from ..projects.folders import project_capture_lock, safe_child
+from ..projects.folders import safe_child
 from ..validation import ProjectError, object_fields
 from .controller import AcquisitionController, RunSnapshot
 from .hardware import HardwareDevices
@@ -189,7 +189,6 @@ class _CaptureSessions:
         self.lock = threading.Lock()
         self.active_run: ProjectRun | None = None
         self.latest_by_project: dict[str, dict] = {}
-        self.project_lock = cache(project_capture_lock)
 
     def _device_factory(self, plan):
         if self.device_factory is not None:
@@ -349,11 +348,7 @@ class _CaptureSessions:
                     self.lock_path,
                     capture_source=self.source,
                 )
-                snapshot = controller.start(
-                    token,
-                    plan,
-                    project_lock=self.project_lock(folder),
-                )
+                snapshot = controller.start(token, plan)
                 run = ProjectRun(controller, folder, project, token)
                 self.active_run = run
                 response = run.response(snapshot)
