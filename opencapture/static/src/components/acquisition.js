@@ -154,29 +154,38 @@ export function bindCapture(
         }
     }
 
-    async function stopCapture(event) {
-        if (stop.hidden || stop.disabled) {
+    async function stopCapture(run, trigger) {
+        if (run.stop_requested || run.state === 'Draining') {
             return;
         }
 
-        const trigger = event.currentTarget;
-        const token = active.run_id;
+        const confirmed = await confirmCaptureStop(trigger);
+        if (
+            !confirmed
+            || !active
+            || active.state === 'Finalized'
+            || active.run_id !== run.run_id
+        ) {
+            return;
+        }
+
+        const token = run.run_id;
         const version = ++generation;
         clearTimeout(timer);
         stopError = '';
         draw(active, true);
 
         try {
-            const run = await request(capturePath(project) + '/' + token + '/stop', 'POST', {});
+            const updated = await request(capturePath(project) + '/' + token + '/stop', 'POST', {});
             if (version !== generation) {
                 return;
             }
 
-            if (run?.run_id !== token) {
+            if (updated?.run_id !== token) {
                 throw new Error('The capture host did not confirm the run ID.');
             }
 
-            draw(run);
+            draw(updated);
             await restore();
         } catch (error) {
             if (version === generation) {
@@ -188,75 +197,39 @@ export function bindCapture(
         }
     }
 
-    // A save or status poll can change the action or run before release.
-    for (const control of [primary, stop]) {
-        let pointerPress;
-        let spacePress;
+    let checkingAction = false;
 
-        function selectedAction() {
-            return {
-                action: control.textContent,
-                runId: active?.run_id
-            };
+    async function handleCaptureToggle(event) {
+        const trigger = event.currentTarget;
+        if (!project || trigger.disabled || checkingAction) {
+            return;
         }
 
-        function matchesAction(press) {
-            return press?.action === control.textContent && press.runId === active?.run_id;
+        checkingAction = true;
+        let run = null;
+        try {
+            const latest = await request(capturePath(project) + '/current');
+            run = latest.run ?? null;
+        } catch (error) {
+            await showError('Could not check capture state', error, trigger);
+            return;
+        } finally {
+            checkingAction = false;
         }
 
-        control.addEventListener('pointerdown', function rememberPointer(event) {
-            pointerPress = {
-                ...selectedAction(),
-                pointerId: event.pointerId
-            };
-        });
+        draw(run);
+        if (run && run.state !== 'Finalized') {
+            await stopCapture(run, trigger);
+            return;
+        }
 
-        control.addEventListener('keydown', function guardCaptureKey(event) {
-            if (event.key === ' ' && !event.repeat) {
-                spacePress = selectedAction();
-            } else if (event.key === 'Enter' && event.repeat) {
-                event.preventDefault();
-            }
-        });
-
-        control.addEventListener('blur', function cancelSpace() {
-            spacePress = null;
-        });
-
-        control.addEventListener('keyup', function checkSpaceRelease(event) {
-            if (event.key !== ' ') {
-                return;
-            }
-
-            const selected = spacePress;
-            spacePress = null;
-            if (!matchesAction(selected)) {
-                event.preventDefault();
-            }
-        });
-
-        control.addEventListener('click', function actOnCapture(event) {
-            if (event.detail > 0 || event.pointerType) {
-                const selected = pointerPress;
-                pointerPress = null;
-                if (
-                    !matchesAction(selected)
-                    || (event.pointerId !== undefined && event.pointerId !== selected.pointerId)
-                ) {
-                    return;
-                }
-            }
-
-            if (!stop.hidden) {
-                return stopCapture(event);
-            }
-
-            // Keyboard activation can stop a run but must never start one.
-            if (control === primary && event.detail === 1 && !primary.disabled) {
-                return saveAcquisition(primary);
-            }
-        });
+        if (trigger === primary) {
+            await saveAcquisition(primary);
+        }
     }
+
+    primary.addEventListener('click', handleCaptureToggle);
+    stop.addEventListener('click', handleCaptureToggle);
 
     return {
         select: function selectProject(next) {
@@ -363,6 +336,28 @@ function formatRamGb(bytes) {
     const gb = bytes / (1024 ** 3);
     const digits = gb === 0 || gb >= 0.01 ? 2 : 4;
     return gb.toFixed(digits) + ' GB';
+}
+
+async function confirmCaptureStop(trigger) {
+    const dialog = await createDialog('Stop PIV capture', 'message', trigger);
+    dialog.body.append(
+        element('p', 'oc-message', 'Stop the running capture?')
+    );
+
+    let confirmed = false;
+    const cancel = button('Cancel', dialog.close);
+    const accept = button(
+        'OK',
+        function confirmStop() {
+            confirmed = true;
+            dialog.close();
+        },
+        'oc-button oc-primary'
+    );
+
+    dialog.footer.append(cancel, accept);
+    await dialog.showUntilClosed(accept);
+    return confirmed;
 }
 
 export async function confirmCaptureStart(project, trigger) {
