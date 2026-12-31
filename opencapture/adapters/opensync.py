@@ -105,7 +105,8 @@ def exchange_scpi(port, command: str, transcript: list | None = None) -> str:
                     record,
                 )
 
-        fields = next(csv.reader([error]), [])
+        rows = list(csv.reader([error]))
+        fields = rows[0] if rows else []
         if not fields or not fields[0].strip().lstrip('+-').isdigit():
             msg = f'Invalid OpenSync acknowledgement: {error!r}'
             raise RuntimeError(msg)
@@ -150,7 +151,8 @@ def send_pulse_commands(
 
 
 def opensync_identity(reply: str) -> tuple[str, str] | None:
-    fields = next(csv.reader([reply]), [])
+    rows = list(csv.reader([reply]))
+    fields = rows[0] if rows else []
     model = [field.strip().casefold() for field in fields[:2]]
     if len(fields) != 4 or model != ['openpiv', 'opensync']:
         return None

@@ -136,7 +136,13 @@ class HardwareCaptureRig:
                 raise ProjectError(msg)
 
     def preview(self, device_id: str) -> Image.Image:
-        camera = next(c for c in self.cameras if c['deviceId'] == device_id)
+        camera = None
+        for item in self.cameras:
+            if item['deviceId'] == device_id:
+                camera = item
+                break
+        if camera is None:
+            raise KeyError(device_id)
         try:
             self._open_cameras([camera])
             value = self.exposures[device_id]

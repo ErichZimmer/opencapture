@@ -149,8 +149,11 @@ def assigned_wiring(config: dict, assignments: dict) -> dict:
 
     for device, camera in assignments.items():
         serial = camera['serial']
-        keys = (device, serial)
-        key = next((item for item in keys if item in config['cameras']), None)
+        key = None
+        for item in (device, serial):
+            if item in config['cameras']:
+                key = item
+                break
         
         if key is None:
             continue

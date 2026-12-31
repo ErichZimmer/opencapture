@@ -447,10 +447,11 @@ class ProjectStore:
             inventory,
         )
         laser_id = project['synchronizer'].laser_profile_id
-        assigned_laser = next(
-            (row for row in catalog['laserProfiles'] if row['id'] == laser_id),
-            None,
-        )
+        assigned_laser = None
+        for row in catalog['laserProfiles']:
+            if row['id'] == laser_id:
+                assigned_laser = row
+                break
         workspace = {
             'project': project,
             'assignedLaser': assigned_laser,
