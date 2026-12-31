@@ -110,12 +110,7 @@ class CalibrationCameras:
                 raise ProjectError(msg)
 
             stream.arm()
-            identifies_edges = getattr(
-                stream,
-                'identifies_trigger_edges',
-                False,
-            )
-            if len(cameras) > 1 and not identifies_edges:
+            if len(cameras) > 1 and not stream.identifies_trigger_edges:
                 msg = (
                     f'{stream.serial} cannot identify common triggers on '
                     f'{line} for multi-camera calibration.'
@@ -123,9 +118,7 @@ class CalibrationCameras:
                 raise ProjectError(msg)
 
         for stream in self.streams.values():
-            verify = getattr(stream, 'verify_ready', None)
-            if verify is not None:
-                verify()
+            stream.verify_ready()
 
         self.next_counter_check = monotonic()
 
@@ -190,7 +183,8 @@ class CalibrationCameras:
             self._poll_stream(device, stream)
 
         if len(self.pending) == len(self.streams) and self.pending:
-            frames, self.pending = self.pending, {}
+            frames = self.pending
+            self.pending = {}
             identity = f'{self.epoch}/{self.expected}'
             self.expected += 1
             self.deadline = None
@@ -222,8 +216,7 @@ class CalibrationCameras:
             if device in self.drained:
                 continue
 
-            count = getattr(stream, 'counted_input_edges', None)
-            edges = count() if count is not None else None
+            edges = stream.counted_input_edges()
             if edges is not None and edges >= self.expected:
                 return True
 
@@ -247,16 +240,10 @@ class CalibrationCameras:
         self.finishing = True
 
         for stream in self.streams.values():
-            cutoff = getattr(stream, 'stop_accepting_triggers', None)
-            if cutoff is not None:
-                cutoff()
+            stream.stop_accepting_triggers()
 
         for stream in self.streams.values():
-            finish_by = getattr(stream, 'finish_by', None)
-            if finish_by is None:
-                stream.finish()
-            else:
-                finish_by(deadline)
+            stream.finish_by(deadline)
 
         while len(self.drained) < len(self.streams):
             expired = monotonic() >= deadline

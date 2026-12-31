@@ -10,7 +10,8 @@ Camera Interface
 ================
 CameraAdapter - Abstract base class for camera sessions and capture streams
 
-CameraStream - Protocol owning one camera's frames from arm through close
+CameraStream - Abstract base class owning one camera's frames from arm through
+close
 
 Frame - Immutable captured frame with optional sample and role metadata
 

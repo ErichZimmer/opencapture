@@ -230,7 +230,7 @@ class HardwareDevices:
             self.roles,
             self.cancel_preparation,
         )
-        self.diagnostics[stream.slot] = getattr(stream, 'diagnostics', {})
+        self.diagnostics[stream.slot] = stream.diagnostics or {}
 
         return stream
 

@@ -18,6 +18,7 @@ from ..validation import ProjectError, gentl_identity
 from .camera import (
     DEFAULT_DRAIN_TIMEOUT,
     CameraAdapter,
+    CameraStream,
     Frame,
     StreamEvent,
     sensor_requested,
@@ -882,7 +883,7 @@ class GenICamAdapter(CameraAdapter):
         return GenTLStream(self, assignment, roles, cancelled)
 
 
-class GenTLStream:
+class GenTLStream(CameraStream):
     """
     CameraStream implementation backed by a GenICamAdapter and GenTL buffer.
     """

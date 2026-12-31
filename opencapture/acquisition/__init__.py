@@ -14,7 +14,8 @@ lifecycles, and run snapshots
 CameraCounts - Immutable per-camera expected, received, saved, and fault
 counts
 
-CameraStream - Protocol owning one camera's frames from arm through close
+CameraStream - Abstract base class owning one camera's frames from arm through
+close
 
 CaptureDevices - Protocol for synchronizer and camera stream session
 ownership

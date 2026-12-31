@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from threading import Event
-from typing import Protocol, Self
+from typing import Self
 
 import numpy as np
 from PIL import Image
@@ -110,9 +111,9 @@ class StreamEvent(Enum):
     DRAINED = 'drained'
 
 
-class CameraStream(Protocol):
+class CameraStream(ABC):
     """
-    Own one camera's frames from arm through close.
+    Abstract base class owning one camera's frames from arm through close.
 
     Attributes
     ----------
@@ -120,29 +121,30 @@ class CameraStream(Protocol):
         Project camera slot alias (for example ``'cam0'``).
     serial : str
         Physical camera serial number.
-
-    Notes
-    -----
-    Optional hooks supported by the acquisition and calibration runners
-    include ``verify_ready()`` just before synchronizer arm, ``begin_read()``
-    for one outstanding asynchronous SDK read, ``stop_accepting_triggers()``
-    to halt new exposures without dropping queued frames, and
-    ``finish_by(deadline)`` for bounded draining.
-
-    Streams that confirm frame identity only after comparing final counts set
-    ``requires_complete_sequence``. Multi-camera calibration streams set
-    ``identifies_trigger_edges`` when they can identify each common trigger.
+    requires_complete_sequence : bool
+        ``True`` when frame identity is confirmed only after comparing final
+        sequence counts.
+    identifies_trigger_edges : bool
+        ``True`` when the stream can identify each common hardware trigger
+        edge for multi-camera calibration.
+    diagnostics : dict or None
+        Optional per-stream diagnostics dictionary recorded in the run report.
     """
 
     slot: str
     serial: str
+    requires_complete_sequence: bool = False
+    identifies_trigger_edges: bool = False
+    diagnostics: dict | None = None
 
+    @abstractmethod
     def arm(self) -> None:
         """
         Configure the camera for triggered capture and wait until ready.
         """
-        ...
+        pass
 
+    @abstractmethod
     def frame_size_bytes(self) -> int:
         """
         Return the size of one unpacked frame in host RAM, in bytes.
@@ -152,8 +154,9 @@ class CameraStream(Protocol):
         int
             Unpacked frame payload size in bytes.
         """
-        ...
+        pass
 
+    @abstractmethod
     def read_event(self) -> StreamEvent | None:
         """
         Return the next pending fault event without reading frame data.
@@ -163,8 +166,9 @@ class CameraStream(Protocol):
         StreamEvent or None
             Pending out-of-band stream event, or ``None`` if none is queued.
         """
-        ...
+        pass
 
+    @abstractmethod
     def read(self) -> Frame | StreamEvent | None:
         """
         Return the next owned frame, an ordered stream event, or ``None``.
@@ -176,8 +180,9 @@ class CameraStream(Protocol):
             ``role``, or ``None`` when unknown), a ``StreamEvent``, or
             ``None`` while waiting for data.
         """
-        ...
+        pass
 
+    @abstractmethod
     def finish(self) -> int | None:
         """
         Seal acquisition so ``read()`` drains frames and emits ``DRAINED``.
@@ -187,13 +192,75 @@ class CameraStream(Protocol):
         int or None
             Optional final hardware exposure count reported by the camera.
         """
-        ...
+        pass
 
+    @abstractmethod
     def close(self) -> None:
         """
         Release device resources; must support retry after partial failure.
         """
-        ...
+        pass
+
+    def verify_ready(self) -> None:
+        """
+        Verify the armed camera is idle and ready just before trigger arm.
+        """
+        pass
+
+    def counted_input_edges(self) -> int | None:
+        """
+        Return hardware trigger edges counted since arm, or ``None``.
+
+        Returns
+        -------
+        int or None
+            Observed hardware input trigger edge count, or ``None`` when
+            unsupported.
+        """
+        return None
+
+    def begin_read(self) -> Future:
+        """
+        Start one asynchronous frame read and return its ``Future``.
+
+        Subclasses whose SDK read calls can block should override this to
+        execute ``read()`` on a worker thread.
+
+        Returns
+        -------
+        concurrent.futures.Future
+            Future resolving to the next ``Frame``, ``StreamEvent``, or
+            ``None``.
+        """
+        future: Future = Future()
+        try:
+            future.set_result(self.read())
+        except Exception as error:
+            future.set_exception(error)
+
+        return future
+
+    def stop_accepting_triggers(self) -> None:
+        """
+        Halt new exposures without discarding already queued frames.
+        """
+        pass
+
+    def finish_by(self, deadline: float) -> int | None:
+        """
+        Seal acquisition with a monotonic drain deadline.
+
+        Parameters
+        ----------
+        deadline : float
+            Monotonic timestamp after which draining completes.
+
+        Returns
+        -------
+        int or None
+            Optional final hardware exposure count reported by the camera.
+        """
+        return self.finish()
 
 
 class CameraAdapter(ABC):

@@ -88,22 +88,19 @@ class _Camera:
             self.adapter = None
 
     def poll_frame(self, timeout):
-        begin = getattr(self.stream, 'begin_read', None)
-        if begin is None:
-            return self.stream.read()
-
         if self.reading is None:
-            self.reading = begin()
+            self.reading = self.stream.begin_read()
             self.read_deadline = time.monotonic() + timeout
 
         done, _ = wait([self.reading], timeout=0.001)
         if not done:
             if time.monotonic() >= self.read_deadline:
                 raise TimeoutError('Camera frame read is still pending.')
-            
+
             return None
 
-        result, self.reading = self.reading, None
+        result = self.reading
+        self.reading = None
 
         return result.result()
 
@@ -156,7 +153,8 @@ class _RunExecution:
             
             wait([self.opening], timeout=min(remaining, 0.05))
 
-        opening, self.opening = self.opening, None
+        opening = self.opening
+        self.opening = None
         self.devices = opening.result()
         self.apply_log = self.devices.transcript
         self.diagnostics = self.devices.diagnostics
@@ -174,7 +172,8 @@ class _RunExecution:
             msg = f'Camera {stage} deadline expired for {camera.slot}.'
             raise RuntimeError(msg)
 
-        prepared, camera.arming = camera.arming, None
+        prepared = camera.arming
+        camera.arming = None
         prepared.result()
 
     def verify_cameras(self):
@@ -183,9 +182,11 @@ class _RunExecution:
             if run.stop_requested.is_set():
                 return False
 
-            verify = getattr(camera.stream, 'verify_ready', None)
-            if verify is not None:
-                self.prepare_camera(camera, verify, 'readiness check')
+            self.prepare_camera(
+                camera,
+                camera.stream.verify_ready,
+                'readiness check',
+            )
 
         return not run.stop_requested.is_set()
 
@@ -225,7 +226,7 @@ class _RunExecution:
             if run.stop_requested.is_set():
                 return
             
-            if getattr(camera.stream, 'requires_complete_sequence', False):
+            if camera.stream.requires_complete_sequence:
                 self.requires_complete_sequence = True
 
         run.storage.check_buffer_capacity(run.cameras)
@@ -265,7 +266,8 @@ class _RunExecution:
                 timeout=self.run.controller.drain_timeout,
             )
             if done:
-                opening, self.opening = self.opening, None
+                opening = self.opening
+                self.opening = None
                 try:
                     self.devices = opening.result()
                 except Exception as error:
@@ -398,11 +400,7 @@ class _RunExecution:
             prefix = (camera.received - 1) // len(run.roles)
             run.match_through = min(run.match_through, prefix)
 
-        provisional = getattr(
-            camera.stream,
-            'requires_complete_sequence',
-            False,
-        )
+        provisional = camera.stream.requires_complete_sequence
         if camera.received > camera.expected:
             run.fault(
                 f'{camera.slot} supplied extra frames.',
@@ -569,12 +567,9 @@ class _RunExecution:
             run.match_through = min(run.match_through, prefix)
 
         # A camera cutoff leaves a finite queue of accepted exposures.
-        if getattr(camera.stream, 'stop_accepting_triggers', None) is not None:
-            if camera.cutoff_failed_at is None:
-                return
-            deadline = camera.cutoff_failed_at + controller.drain_timeout
-        else:
-            deadline = self.terminal_drain_deadline
+        if camera.cutoff_failed_at is None:
+            return
+        deadline = camera.cutoff_failed_at + controller.drain_timeout
 
         if time.monotonic() >= deadline:
             camera.frame_fault = True
@@ -600,6 +595,7 @@ class _RunExecution:
         for camera in run.cameras:
             if (
                 camera.drained
+                or camera.stream is None
                 or camera.arming is not None
                 or camera.reading is not None
             ):
@@ -609,24 +605,24 @@ class _RunExecution:
                 self.terminal_drain_deadline is not None
                 and time.monotonic() >= self.terminal_drain_deadline
             )
-            cutoff = getattr(camera.stream, 'stop_accepting_triggers', None)
             stop_input = (
                 run.stop_requested.is_set()
                 or not self.source_quiet
                 or grace_elapsed
             )
 
-            if cutoff is not None and stop_input and not camera.cutoff_started:
+            if stop_input and not camera.cutoff_started:
                 camera.cutoff_started = True
                 camera.cutoff = start_device_operation(
-                    cutoff,
+                    camera.stream.stop_accepting_triggers,
                     f'capture-cutoff-{camera.slot}',
                 )
 
             if camera.cutoff is not None:
                 if not camera.cutoff.done():
                     continue
-                completed, camera.cutoff = camera.cutoff, None
+                completed = camera.cutoff
+                camera.cutoff = None
                 try:
                     completed.result()
                 except Exception as error:
@@ -643,11 +639,9 @@ class _RunExecution:
 
             camera.finish_requested = True
             try:
-                finish_by = getattr(camera.stream, 'finish_by', None)
-                if finish_by is None:
-                    camera.buffered_through = camera.stream.finish()
-                else:
-                    camera.buffered_through = finish_by(transfer_deadline)
+                camera.buffered_through = camera.stream.finish_by(
+                    transfer_deadline
+                )
             except Exception as error:
                 run.fault(f'{camera.slot} drain failed: {error}')
                 run.match_through = run.matched
@@ -666,14 +660,9 @@ class _RunExecution:
                 self.terminal_drain_deadline,
             )
 
-        deadline = transfer_deadline
-        has_finish_by = any(
-            getattr(camera.stream, 'finish_by', None) for camera in run.cameras
-        )
-        if has_finish_by:
-            # FrameStart has no live edge counter. Give the SDK a bounded
-            # polling interval after its exposure and transfer grace.
-            deadline += controller.drain_timeout
+        # FrameStart has no live edge counter. Give the SDK a bounded
+        # polling interval after its exposure and transfer grace.
+        deadline = transfer_deadline + controller.drain_timeout
 
         recovering = not self.terminal
         if recovering:

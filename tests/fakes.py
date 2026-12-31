@@ -107,7 +107,7 @@ def _build_pattern_pixels(slot, sample, order, bits, gain, binned, region):
     )
 
 
-class FakeCamera:
+class FakeCamera(CameraStream):
     def __init__(self, sync: 'FakeDevices', camera: dict) -> None:
         self.sync = sync
         self.slot = camera['alias']
