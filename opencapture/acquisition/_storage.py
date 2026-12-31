@@ -105,32 +105,20 @@ class _RunStorage:
             aligned = self._confirm_buffered_camera(camera, frames)
 
             for order, frame in frames.items():
-                sample_index, phase = divmod(order - 1, len(run.roles))
-                sample = sample_index + 1
                 if order <= camera.saved_through:
                     continue
 
-                identity = {
-                    'camera_slot': camera.slot,
-                    'acquisition_order': order,
-                    'sample': sample if aligned else None,
-                    'exposure_role': run.roles[phase] if aligned else None,
-                    'device_frame_id': frame.device_frame_id,
-                    'device_timestamp_ticks': frame.device_timestamp_ticks,
-                }
-
-                path = None
-                unpublished = True
-                if buffer.pending_write == identity:
-                    _, _, missing = self.dataset.reconcile_writes([identity])
-                    unpublished = (camera.slot, order) in missing
-                    path = self.dataset.first_image
-
-                if unpublished:
-                    buffer.pending_write = identity
-                    path = self.dataset.save_frame(frame.pixels, **identity)
-
-                buffer.pending_write = None
+                sample_index, phase = divmod(order - 1, len(run.roles))
+                sample = sample_index + 1
+                path = self.dataset.save_frame(
+                    frame.pixels,
+                    camera_slot=camera.slot,
+                    acquisition_order=order,
+                    sample=sample if aligned else None,
+                    exposure_role=run.roles[phase] if aligned else None,
+                    device_frame_id=frame.device_frame_id,
+                    device_timestamp_ticks=frame.device_timestamp_ticks,
+                )
                 camera.saved_through = order
                 camera.saved += 1
                 if self.first_image is None:

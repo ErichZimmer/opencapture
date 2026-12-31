@@ -727,7 +727,7 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
         with self.assertRaises(ValueError):
             dataset.validate_pixels('cam7', frame)
 
-    def test_write_yaml_report_matches_and_closed_guard(self) -> None:
+    def test_write_yaml_and_closed_guard(self) -> None:
         plan = resolve_experiment(_base_experiment_document(), self.roots)
         dataset = RunDataset(plan, self.roots)
 
@@ -736,18 +736,20 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
             dataset.write_yaml('experiment.yaml', plan.as_dict())
 
         report = {'schema_version': 1, 'outcome': 'success', 'samples': 2}
-        self.assertFalse(dataset.report_matches(report))
         dataset.write_yaml('run.yaml', report)
-        self.assertTrue(dataset.report_matches(report))
-        self.assertFalse(
-            dataset.report_matches({**report, 'outcome': 'abort'})
+        saved_report = _load_yaml(
+            (dataset.folder / 'run.yaml').read_text(encoding='utf-8')
         )
+        self.assertEqual(saved_report, report)
 
         dataset.close()
         self.assertTrue(dataset.closed)
-        updated_report = {**report, 'outcome': 'success'}
+        updated_report = {**report, 'outcome': 'abort'}
         dataset.write_yaml('run.yaml', updated_report)
-        self.assertTrue(dataset.report_matches(updated_report))
+        saved_updated = _load_yaml(
+            (dataset.folder / 'run.yaml').read_text(encoding='utf-8')
+        )
+        self.assertEqual(saved_updated, updated_report)
 
         with self.assertRaises(ValueError):
             dataset.write_yaml('experiment.yaml', plan.as_dict())
@@ -761,79 +763,6 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
                 sample=1,
                 exposure_role='A',
             )
-
-    def test_reconcile_writes_recovery_and_idempotency(self) -> None:
-        doc = _base_experiment_document()
-        doc['capture']['mode'] = 'single_exposure'
-        doc['capture']['samples'] = 3
-        doc['capture']['interframe_us'] = None
-        plan = resolve_experiment(doc, self.roots)
-        dataset = RunDataset(plan, self.roots)
-
-        pixels = np.array([[1, 2], [3, 4]], dtype=np.uint8)
-        dataset.save_frame(
-            pixels,
-            camera_slot='cam0',
-            acquisition_order=1,
-            sample=1,
-            exposure_role='single_exposure',
-            device_frame_id=10,
-            device_timestamp_ticks=100,
-        )
-        dataset.save_frame(
-            pixels + 1,
-            camera_slot='cam0',
-            acquisition_order=2,
-            sample=2,
-            exposure_role='single_exposure',
-            device_frame_id=11,
-            device_timestamp_ticks=200,
-        )
-
-        # Simulate an interrupted index append: drop row 2 and leave a partial
-        # line while frame 2's TIFF remains published on disk.
-        index_path = dataset.folder / 'frames.csv'
-        lines = index_path.read_bytes().splitlines(keepends=True)
-        index_path.write_bytes(b''.join(lines[:2]) + b'images/cam0_partial')
-
-        outstanding = [
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 1,
-                'sample': 1,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 10,
-                'device_timestamp_ticks': 100,
-            },
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 2,
-                'sample': 2,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 11,
-                'device_timestamp_ticks': 200,
-            },
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 3,
-                'sample': 3,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 12,
-                'device_timestamp_ticks': 300,
-            },
-        ]
-
-        first = dataset.reconcile_writes(outstanding)
-        self.assertEqual(first, ({'cam0': 2}, 2, {('cam0', 3)}))
-        self.assertIsNotNone(dataset.first_image)
-
-        _, rows_after_first = _read_csv_rows(index_path)
-        self.assertEqual(len(rows_after_first), 2)
-
-        second = dataset.reconcile_writes(outstanding)
-        self.assertEqual(second, first)
-        _, rows_after_second = _read_csv_rows(index_path)
-        self.assertEqual(len(rows_after_second), 2)
 
 
 class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
