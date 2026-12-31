@@ -3,6 +3,7 @@ from threading import Event
 
 from ..adapters.camera import CameraStream
 from ..adapters.registry import AdapterRegistry, selected_camera
+from ..adapters.synchronizer import SynchronizerOpenError
 from ..validation import check_device_exposure
 
 
@@ -42,7 +43,7 @@ class HardwareDevices:
     Parameters
     ----------
     selector : str
-        Synchronizer device selector passed to ``adapter_class.open``.
+        Synchronizer device selector passed to ``adapter_class.connect``.
     transcript : list of dict or None, optional
         Mutable command log populated by the synchronizer adapter.
     adapter_class : type
@@ -78,8 +79,18 @@ class HardwareDevices:
         self.idle_camera = None
         self.synchronizer = adapter_class(transcript=transcript)
         self.transcript = self.synchronizer.transcript
-        self.connection = self.synchronizer.open(selector)
-        self.connection.__enter__()
+        try:
+            self.synchronizer.connect(selector)
+        except BaseException as error:
+            try:
+                self.synchronizer.closed_status = self.synchronizer.close()
+            except Exception as cleanup:
+                raise SynchronizerOpenError(
+                    self.synchronizer,
+                    error,
+                    cleanup,
+                ) from cleanup
+            raise
         self.camera_adapters = {}
         self.cancel_preparation = None
         self.roles = ()
@@ -285,12 +296,6 @@ class HardwareDevices:
         if self.closed:
             return self.synchronizer.closed_status
 
-        if self.connection is None:
-            # A failed context exit consumes the generator.
-            self.synchronizer.closed_status = self.synchronizer.close()
-        else:
-            connection, self.connection = self.connection, None
-            connection.__exit__(None, None, None)
-
+        self.synchronizer.closed_status = self.synchronizer.close()
         self.closed = True
         return self.synchronizer.closed_status

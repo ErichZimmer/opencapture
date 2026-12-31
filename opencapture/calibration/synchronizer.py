@@ -31,7 +31,6 @@ class CalibrationSynchronizer:
         self.profiles = {row['id']: row for row in catalog['profiles']}
         self.registry = registry
         self.capture = None
-        self.connection = None
 
     def open(self, assignment: dict) -> None:
         device = self.devices.get(assignment['deviceId'])
@@ -47,9 +46,12 @@ class CalibrationSynchronizer:
             adapter.validate_selector(selector)
 
         self.capture = adapter()
-        connection = self.capture.open(selector)
-        connection.__enter__()
-        self.connection = connection
+        try:
+            self.capture.connect(selector)
+        except BaseException:
+            self.capture.closed_status = self.capture.close()
+            self.capture = None
+            raise
 
         identity = self.capture.identity or selector
         if expected is not None and identity != expected:
@@ -180,10 +182,6 @@ class CalibrationSynchronizer:
                 raise RuntimeError(msg)
 
     def close(self) -> None:
-        if self.connection is not None:
-            connection, self.connection = self.connection, None
-            connection.__exit__(None, None, None)
-        elif self.capture is not None:
-            self.capture.close()
-
-        self.capture = None
+        if self.capture is not None:
+            self.capture.closed_status = self.capture.close()
+            self.capture = None

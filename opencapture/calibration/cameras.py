@@ -3,7 +3,11 @@ from time import monotonic, sleep
 
 from PIL import Image
 
-from ..adapters.camera import StreamEvent, validate_frame_pixels
+from ..adapters.camera import (
+    StreamEvent,
+    sensor_requested,
+    validate_frame_pixels,
+)
 from ..adapters.registry import selected_camera
 from ..validation import ProjectError
 from .rig import SynchronizationLost
@@ -32,7 +36,6 @@ class CalibrationCameras:
         self.assignments = assignments
         self.registry = registry
         self.adapters = {}
-        self.sessions = {}
         self.streams = {}
         self.pending = {}
         self.drained = set()
@@ -50,9 +53,8 @@ class CalibrationCameras:
             adapter_id = assignment['profile']['adapter']
             adapter = selected_camera(adapter_id, self.registry)()
             self.adapters[device] = adapter
-            session = adapter.open(assignment)
-            session.__enter__()
-            self.sessions[device] = session
+            sensor_requested(assignment)
+            adapter.connect(assignment)
             adapter.configure_output(assignment)
 
     def exposures(self) -> dict:
@@ -274,14 +276,10 @@ class CalibrationCameras:
                 polling_tim_s = 0.002
                 sleep(polling_tim_s)
 
-    def _close_session(self, device):
-        session = self.sessions.pop(device, None)
-        if session is None:
-            self.adapters[device].close()
-        else:
-            session.__exit__(None, None, None)
-
-        del self.adapters[device]
+    def _close_adapter(self, device):
+        adapter = self.adapters.pop(device, None)
+        if adapter is not None:
+            adapter.close()
 
     def close(self) -> None:
         try:
@@ -289,6 +287,6 @@ class CalibrationCameras:
         finally:
             # A failed stream may still own callbacks on its borrowed camera.
             with ExitStack() as cleanup:
-                for device in self.adapters:
+                for device in list(self.adapters):
                     if device not in self.streams:
-                        cleanup.callback(self._close_session, device)
+                        cleanup.callback(self._close_adapter, device)

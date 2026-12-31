@@ -3,7 +3,13 @@ from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from functools import partial
 
-from ..adapters.camera import CameraAdapter, CameraStream, Frame, StreamEvent
+from ..adapters.camera import (
+    CameraAdapter,
+    CameraStream,
+    Frame,
+    StreamEvent,
+    sensor_requested,
+)
 from ..host import start_device_operation
 from ._waveform import finite_waveform
 from .camera import ResolvedCamera
@@ -20,7 +26,6 @@ class _Camera:
     assignment: ResolvedCamera
     stream: CameraStream | None = None
     adapter: CameraAdapter | None = None
-    session: object = None
     received: int = 0
     saved: int = 0
     saved_through: int = 0
@@ -51,9 +56,8 @@ class _Camera:
 
         try:
             if self.adapter is not None:
-                session = self.adapter.open(record)
-                session.__enter__()
-                self.session = session
+                sensor_requested(record)
+                self.adapter.connect(record)
                 self.adapter.configure_output(record)
 
             if cancelled.is_set():
@@ -80,12 +84,7 @@ class _Camera:
             self.stream = None
 
         if self.adapter is not None:
-            session, self.session = self.session, None
-            if session is None:
-                self.adapter.close()
-            else:
-                session.__exit__(None, None, None)
-
+            self.adapter.close()
             self.adapter = None
 
     def poll_frame(self, timeout):
