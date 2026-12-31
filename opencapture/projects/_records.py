@@ -4,7 +4,6 @@ import math
 import os
 import re
 import tempfile
-from contextlib import ExitStack
 from pathlib import Path
 
 from ..validation import (
@@ -252,7 +251,6 @@ def write_camera_files(
     folder: Path,
     before: dict[str, dict],
     after: dict[str, dict],
-    rollback: ExitStack,
 ) -> None:
     directory = contained_path(folder, 'devices')
     if after:
@@ -271,11 +269,6 @@ def write_camera_files(
             write_record(path, after[slot])
         else:
             path.unlink()
-
-        if slot in before:
-            rollback.callback(write_record, path, before[slot])
-        else:
-            rollback.callback(path.unlink)
 
 
 def new_camera_file(camera: dict, profile: dict, mode: str) -> dict:

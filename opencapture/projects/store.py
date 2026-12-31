@@ -7,7 +7,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..validation import (
@@ -808,23 +808,17 @@ class ProjectStore:
 
             project['revision'] += 1
             path = contained_path(folder, 'project.json')
-            with ExitStack() as rollback:
-                if after != before:
-                    write_camera_files(folder, before, after, rollback)
+            if after != before:
+                write_camera_files(folder, before, after)
 
-                if rename is not None:
-                    locations, new_name = rename
-                    entry = {'name': new_name, 'path': str(folder)}
-                    if locations[identifier] != entry:
-                        updated = {**locations, identifier: entry}
-                        self.state.save_project_locations(updated)
-                        rollback.callback(
-                            self.state.save_project_locations,
-                            locations,
-                        )
+            if rename is not None:
+                locations, new_name = rename
+                entry = {'name': new_name, 'path': str(folder)}
+                if locations[identifier] != entry:
+                    updated = {**locations, identifier: entry}
+                    self.state.save_project_locations(updated)
 
-                write_record(path, project_record(project))
-                rollback.pop_all()
+            write_record(path, project_record(project))
 
             saved, _ = self._records(identifier, folder, inventory=inventory)
 

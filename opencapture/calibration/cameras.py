@@ -70,13 +70,8 @@ class CalibrationCameras:
         }
 
     def set_exposures(self, values: dict) -> None:
-        with ExitStack() as rollback:
-            for device, value in values.items():
-                adapter = self.adapters[device]
-                rollback.callback(adapter.set_exposure, adapter.exposure_us)
-                adapter.set_exposure(value)
-
-            rollback.pop_all()
+        for device, value in values.items():
+            self.adapters[device].set_exposure(value)
 
     def preview(self, device: str):
         return self.adapters[device].preview()
