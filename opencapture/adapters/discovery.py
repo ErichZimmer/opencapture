@@ -197,8 +197,6 @@ class DeviceInventory:
                     width, height = adapter._check_resolution()
         except Timeout as error:
             raise ProjectError(HOST_BUSY, 409) from error
-        except NotImplementedError:
-            return
         except ProjectError:
             raise
         except Exception as error:

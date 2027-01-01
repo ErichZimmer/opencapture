@@ -276,7 +276,8 @@ class CameraAdapter(ABC):
     the abstract hooks ``_check_bit_depth(pixel_format)``,
     ``_set_bit_depth(pixel_format)``, ``_check_resolution()`` (return the
     full sensor ``(width, height)`` in pixels for the active pixel format),
-    ``_check_roi(roi, resolution)``, and ``_set_roi(roi, resolution)``.
+    ``_check_roi(roi, resolution)``, ``_set_roi(roi, resolution)``, and
+    ``_set_exposure(exposure_us)``.
     ``roi`` is ``None`` or a dict with ``'xStart'``, ``'yStart'``,
     ``'xEnd'``, and ``'yEnd'`` keys, and ``resolution`` is
     ``(width, height)`` from ``_check_resolution()``.
@@ -285,9 +286,9 @@ class CameraAdapter(ABC):
     ``_check_binning(enabled)`` / ``_set_binning(enabled)`` /
     ``_verify_binning()`` for sensor binning, ``_check_gain(gain_db)`` /
     ``_set_gain(gain_db)`` for manual gain in dB (defaults reject nonzero
-    gain), ``_check_exposure(exposure_us)`` / ``_set_exposure(exposure_us)``
-    for exposure updates, and ``check_capture_timing(...)`` for live
-    readout-dependent timing checks.
+    gain), ``_check_exposure(exposure_us)`` for custom exposure validation,
+    and ``check_capture_timing(...)`` for live readout-dependent timing
+    checks.
     """
 
     @classmethod
@@ -384,8 +385,9 @@ class CameraAdapter(ABC):
             msg = f'Exposure {exposure_us} µs outside {low} to {high} µs.'
             raise ValueError(msg)
 
+    @abstractmethod
     def _set_exposure(self, exposure_us: float) -> None:
-        raise NotImplementedError
+        pass
 
     def _verify_binning(self) -> None:
         pass
@@ -515,6 +517,7 @@ class CameraAdapter(ABC):
         finally:
             self.close()
 
+    @abstractmethod
     def connect(self, assignment: dict) -> None:
         """
         Connect to the assigned physical camera in an idle state.
@@ -524,7 +527,7 @@ class CameraAdapter(ABC):
         assignment : dict
             Resolved camera assignment dictionary.
         """
-        raise NotImplementedError('Camera sessions are unsupported.')
+        pass
 
     def close(self) -> None:
         """
@@ -533,6 +536,7 @@ class CameraAdapter(ABC):
         pass
 
     @property
+    @abstractmethod
     def exposure_us(self) -> float:
         """
         Current camera exposure duration in microseconds.
@@ -542,9 +546,10 @@ class CameraAdapter(ABC):
         float
             Active exposure time in microseconds.
         """
-        raise NotImplementedError
+        pass
 
     @property
+    @abstractmethod
     def exposure_limits(self) -> tuple[float, float]:
         """
         Minimum and maximum supported exposure durations in microseconds.
@@ -554,9 +559,10 @@ class CameraAdapter(ABC):
         tuple of (float, float)
             ``(min_us, max_us)`` exposure bounds reported by the device.
         """
-        raise NotImplementedError
+        pass
 
     @property
+    @abstractmethod
     def pixel_format(self) -> str:
         """
         Active camera monochrome pixel format name.
@@ -566,7 +572,7 @@ class CameraAdapter(ABC):
         str
             Current pixel format (for example ``'Mono8'`` or ``'Mono12'``).
         """
-        raise NotImplementedError
+        pass
 
     def set_exposure(self, exposure_us: float) -> None:
         """
@@ -580,6 +586,7 @@ class CameraAdapter(ABC):
         self._check_exposure(exposure_us)
         self._set_exposure(exposure_us)
 
+    @abstractmethod
     def preview(self) -> Image.Image:
         """
         Acquire one software-triggered preview image from the open camera.
@@ -589,4 +596,4 @@ class CameraAdapter(ABC):
         PIL.Image.Image
             Preview image with ``info['sensorBits']`` populated.
         """
-        raise NotImplementedError
+        pass
