@@ -163,7 +163,7 @@ low-power lamp-to-Q-switch delay), enter:
    The **Laser Profiles** editor (**Diode** mode).
 
 For **Diode** illuminators (for example, shipped ``OpenLDS``: 1 µs minimum
-separation), enter:
+separation, 0.5–100 µs pulse duration, 250 kHz maximum frequency), enter:
 
 * **Pulse separation (min / max µs)** — Minimum recovery interval between
   consecutive pulses on the same channel.

@@ -5,8 +5,8 @@
   "kind": "diode",
   "minSeparationUs": 1,
   "maxSeparationUs": null,
-  "minDurationUs": null,
-  "maxDurationUs": null,
+  "minDurationUs": 0.5,
+  "maxDurationUs": 100,
   "minFrequencyHz": null,
-  "maxFrequencyHz": null
+  "maxFrequencyHz": 250000
 }
