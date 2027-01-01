@@ -1,3 +1,4 @@
+import logging
 from collections import deque
 from time import monotonic
 
@@ -16,6 +17,8 @@ __all__ = [
     'camera_records',
     'project_exposures',
 ]
+
+LOG = logging.getLogger(__name__)
 
 
 class SynchronizationLost(Exception):
@@ -118,7 +121,8 @@ class HardwareCaptureRig:
         try:
             self._open_sync()
             self.sync_available = self.sync_open
-        except Exception:
+        except Exception as error:
+            LOG.warning('Calibration synchronizer unavailable: %s', error)
             self.sync_available = False
             if self.sync_open:
                 self.synchronizer.close()
