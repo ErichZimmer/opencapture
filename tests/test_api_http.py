@@ -549,6 +549,7 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         laser_ids = {row['id'] for row in library['laserProfiles']}
         self.assertIn('camera-a2a1920-160umbas', cam_ids)
         self.assertIn('camera-a2a1920-160umpro', cam_ids)
+        self.assertIn('camera-aca1920-150um', cam_ids)
         self.assertIn('camera-aca2500-60um', cam_ids)
         self.assertIn('sync-standard', sync_ids)
         self.assertIn('laser-evergreen', laser_ids)

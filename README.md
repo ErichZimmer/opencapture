@@ -2,7 +2,7 @@
 
 OpenCapture is open-source laboratory acquisition software for Particle Image Velocimetry (PIV) and fluid velocimetry experiments. Part of the OpenPIV ecosystem, it coordinates hardware-triggered camera exposures, pulse synchronization, and laser illumination through a local browser workspace and a reproducible YAML command-line interface.
 
-![OpenCapture Visualize Timing dialog showing synchronizer flashlamp, Q-switch, and camera trigger channels with interactive A and B cursors](./assets/opencapture-timing.png)
+![OpenCapture Visualize Timing dialog](./assets/opencapture-timing.png)
 
 ## Overview
 
@@ -24,7 +24,7 @@ OpenCapture includes bundled equipment profiles for the following laboratory har
 
 | Equipment | Bundled profiles |
 | --- | --- |
-| Cameras | Basler `acA2500-60um`, Basler `a2A1920-160umBAS` |
+| Cameras | Basler `acA1920-150um`, `acA2500-60um`, `a2A1920-160um` BAS and PRO |
 | Synchronizer | [OpenSync](https://github.com/ErichZimmer/OpenSync) |
 | Lasers | `EverGreen 200` (flashlamp), `OpenLDS` (diode) |
 
@@ -91,15 +91,12 @@ python -c "from pathlib import Path; import opencapture; print(Path(opencapture.
 
 ## Documentation
 
-Full documentation is hosted at [erichz.net/opencapture](https://erichz.net/opencapture/):
+Full documentation can be found [here](https://erichz.net/opencapture/).
 
-- [User Guide](https://erichz.net/opencapture/users_guide/index.html) — installation, workspace menus, profiles, adapters, and timing visualization
-- [PIV Acquisition and Datasets](https://erichz.net/opencapture/users_guide/acquisition.html) — acquisition modes, run lifecycle, and RAM review
-- [Calibration Images](https://erichz.net/opencapture/users_guide/calibration.html) — multi-camera calibration workflow, Z-position tagging, and history archiving
-- [Bench Qualification](https://erichz.net/opencapture/users_guide/bench_qualification.html) — hardware verification procedures and evidence checklist
-- [API Reference](https://erichz.net/opencapture/api_reference/index.html) — CLI commands, [Experiment YAML v2](https://erichz.net/opencapture/api_reference/experiment_yaml.html), [dataset format](https://erichz.net/opencapture/api_reference/dataset_format.html), and Python modules
-- [Reference Manual (PDF)](https://erichz.net/opencapture/OpenCapture.pdf) — complete single-file PDF reference manual
-- [OpenSync](https://github.com/ErichZimmer/OpenSync) — companion open-source PIV pulse synchronizer
+- [User Guide](https://erichz.net/opencapture/users_guide/index.html) - installation, workspace menus, profiles, adapters, and timing visualization
+- [API Reference](https://erichz.net/opencapture/api_reference/index.html) - CLI commands and Python modules
+- [Reference Manual (PDF)](https://erichz.net/opencapture/OpenCapture.pdf) - complete single-file PDF reference manual
+- [OpenSync](https://github.com/ErichZimmer/OpenSync) - companion open-source PIV pulse synchronizer
 
 ## Development and testing
 

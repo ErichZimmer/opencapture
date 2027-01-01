@@ -1,0 +1,41 @@
+{
+  "type": "camera",
+  "id": "camera-aca1920-150um",
+  "name": "acA1920-150um",
+  "resolutionX": 1984,
+  "resolutionY": 1264,
+  "bitDepths": [
+    "Mono8",
+    "Mono10"
+  ],
+  "minGainDb": 0,
+  "maxGainDb": 12,
+  "sensorBinning": false,
+  "adapter": "basler",
+  "triggerInput": 4,
+  "triggerTtlWidthUs": 100,
+  "minExposureUs": 100,
+  "maxExposureUs": 1000000,
+  "defaultExposureUs": 300,
+  "pivShutter": true,
+  "fixedExposures": false,
+  "pivExposure": {
+    "minExposureUs": 100,
+    "maxExposureUs": 1000,
+    "defaultExposureUs": 200
+  },
+  "timingByDepth": {
+    "Mono8": {
+      "triggerDelayUs": 3.4,
+      "minInterframeUs": 91,
+      "maxFrameRateHz": 110,
+      "maxPivRateHz": 55
+    },
+    "Mono10": {
+      "triggerDelayUs": 3.4,
+      "minInterframeUs": 91,
+      "maxFrameRateHz": 55,
+      "maxPivRateHz": 27
+    }
+  }
+}

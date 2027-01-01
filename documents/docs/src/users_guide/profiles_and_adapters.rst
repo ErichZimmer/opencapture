@@ -82,6 +82,13 @@ Shipped camera profiles:
      - PIV shutter
      - Delay (µs)
      - Min gap (µs)
+   * - ``acA1920-150um``
+     - ``Basler``
+     - 1984 × 1264
+     - ``Line4``
+     - Yes
+     - 3.4 (8/10-bit)
+     - 91 (8/10-bit)
    * - ``acA2500-60um``
      - ``Basler``
      - 2592 × 2048

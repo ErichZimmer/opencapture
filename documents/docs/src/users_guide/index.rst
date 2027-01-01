@@ -62,8 +62,8 @@ OpenCapture includes starter profiles and adapters for these devices:
    * - Category
      - Included profiles and drivers
    * - Cameras
-     - Basler ``acA2500-60um``, Basler ``a2A1920-160umBAS``, Basler
-       ``a2A1920-160umPRO``
+     - Basler ``acA1920-150um``, Basler ``acA2500-60um``, Basler
+       ``a2A1920-160umBAS``, Basler ``a2A1920-160umPRO``
    * - Synchronizer
      - OpenSync
    * - Lasers

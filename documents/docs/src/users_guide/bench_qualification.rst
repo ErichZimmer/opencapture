@@ -41,9 +41,9 @@ Qualification procedure
    **Verify:** Each camera appears with the expected serial number and GenTL
    transport (for example, ``USB3`` via ``ProducerU3V.cti``).
 
-3. Bind the matching camera profile (for example, ``acA2500-60um``,
-   ``a2A1920-160umPRO``, or ``a2A1920-160umBAS``), assign a slot, and click
-   **Save**.
+3. Bind the matching camera profile (for example, ``acA1920-150um``,
+   ``acA2500-60um``, ``a2A1920-160umPRO``, or ``a2A1920-160umBAS``), assign a
+   slot, and click **Save**.
 
    **Verify:** **Assigned Devices** displays ``Profile matched``.
 
