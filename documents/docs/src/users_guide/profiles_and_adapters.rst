@@ -82,6 +82,13 @@ Shipped camera profiles:
      - PIV shutter
      - Delay (µs)
      - Min gap (µs)
+   * - ``acA1920-150um``
+     - ``Basler``
+     - 1984 × 1264
+     - ``Line4``
+     - Yes
+     - 3.4 (8/10-bit)
+     - 91 (8/10-bit)
    * - ``acA2500-60um``
      - ``Basler``
      - 2592 × 2048
@@ -156,7 +163,7 @@ low-power lamp-to-Q-switch delay), enter:
    The **Laser Profiles** editor (**Diode** mode).
 
 For **Diode** illuminators (for example, shipped ``OpenLDS``: 1 µs minimum
-separation), enter:
+separation, 0.5–100 µs pulse duration, 250 kHz maximum frequency), enter:
 
 * **Pulse separation (min / max µs)** — Minimum recovery interval between
   consecutive pulses on the same channel.
