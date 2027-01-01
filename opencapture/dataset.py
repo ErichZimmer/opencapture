@@ -1,15 +1,14 @@
 import csv
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime
-from io import SEEK_END, StringIO
+from io import StringIO
 from pathlib import Path
 from uuid import uuid4
 
 import imageio.v3 as iio
 import numpy as np
-from PIL import Image
 from ruamel.yaml import YAML
 
 from .adapters.camera import validate_frame_pixels
@@ -96,20 +95,6 @@ def _yaml_bytes(document):
     return buffer.getvalue().encode('utf-8')
 
 
-def _index_append_offset(index):
-    end = index.seek(0, SEEK_END)
-    boundary = end
-    while boundary:
-        index.seek(boundary - 1)
-        if index.read(1) == b'\n':
-            if boundary < end:
-                index.truncate(boundary)
-            return boundary
-        boundary -= 1
-
-    raise OSError('The frame index has no complete header.')
-
-
 def _frame_name(roles, acquisition_order, sample, exposure_role):
     if type(acquisition_order) is not int or acquisition_order < 1:
         raise ValueError('Acquisition order must be a positive integer.')
@@ -127,30 +112,6 @@ def _frame_name(roles, acquisition_order, sample, exposure_role):
     if exposure_role in ('A', 'B'):
         return f'img_{sample:06d}_{exposure_role.lower()}.tif'
     return f'frame_{sample:06d}.tif'
-
-
-class _SampleCounter:
-    def __init__(self, folder, slots, roles):
-        self.folder = folder
-        self.saved = dict.fromkeys(slots, 0)
-        self.expected = {(slot, role) for slot in slots for role in roles}
-        self.partial_samples = {}
-        self.completed = 0
-        self.first_image = None
-
-    def record(self, path, slot, sample, role):
-        if self.first_image is None:
-            self.first_image = self.folder / path
-        self.saved[slot] += 1
-        if not sample:
-            return
-
-        sample_number = int(sample)
-        identities = self.partial_samples.setdefault(sample_number, set())
-        identities.add((slot, role))
-        if identities == self.expected:
-            self.completed += 1
-            del self.partial_samples[sample_number]
 
 
 class RunDataset:
@@ -226,7 +187,6 @@ class RunDataset:
             raise ProjectError(msg)
 
         self.closed = False
-        self.first_image = None
 
         base = datetime.now().strftime('run_%y%m%d_%H%M%S')
         suffix = 0
@@ -313,114 +273,14 @@ class RunDataset:
         ) as stream:
             stream.write(_yaml_bytes(document))
 
-    def report_matches(self, report: dict) -> bool:
-        try:
-            actual = (self.folder / 'run.yaml').read_bytes()
-        except FileNotFoundError:
-            return False
-
-        return actual == _yaml_bytes(report)
-
-    def reconcile_writes(
-        self,
-        outstanding: Iterable[dict],
-    ) -> tuple[dict[str, int], int, set[tuple[str, int]]]:
-        unindexed = {
-            (item['camera_slot'], item['acquisition_order']): item
-            for item in outstanding
-        }
-        counter = _SampleCounter(self.folder, self._formats, self._roles)
-        self.first_image = None
-
-        try:
-            self._scan_committed_index(unindexed, counter)
-            unpublished = self._reconcile_unindexed_tiffs(unindexed, counter)
-        finally:
-            self.first_image = counter.first_image
-
-        return counter.saved, counter.completed, unpublished
-
-    def _scan_committed_index(self, unindexed, counter):
-        with (self.folder / 'frames.csv').open('r+b') as index:
-            index.readline()
-            while True:
-                start = index.tell()
-                line = index.readline()
-                if not line:
-                    break
-                if not line.endswith(b'\n'):
-                    index.truncate(start)
-                    break
-
-                row = next(csv.reader([line.decode('utf-8')]))
-                path, slot, order, sample, role, *_ = row
-                unindexed.pop((slot, int(order)), None)
-                counter.record(path, slot, sample, role)
-
-    def _reconcile_unindexed_tiffs(self, unindexed, counter):
-        unpublished = set()
-        for key, identity in unindexed.items():
-            relative = self._frame_path(
-                identity['camera_slot'],
-                identity['acquisition_order'],
-                identity['sample'],
-                identity['exposure_role'],
-            )
-            try:
-                stream = (self.folder / relative).open('rb')
-            except FileNotFoundError:
-                unpublished.add(key)
-                continue
-
-            with stream, Image.open(stream) as image:
-                metadata = json.loads(image.tag_v2[270])
-
-            slot = identity['camera_slot']
-            expected_metadata = {
-                **identity,
-                'pixel_format': self._formats[slot],
-                'path': relative.as_posix(),
-            }
-            if metadata != expected_metadata:
-                msg = (
-                    'TIFF identity differs from the pending write: '
-                    f'{relative}'
-                )
-                raise ValueError(msg)
-
-            self._append_frame_row(metadata)
-            counter.record(
-                relative,
-                slot,
-                identity['sample'],
-                identity['exposure_role'],
-            )
-
-        return unpublished
-
     def _append_index_row(self, row, *, header=False):
-        text = StringIO(newline='')
-        csv.writer(text).writerow(row)
-        record = text.getvalue().encode('utf-8')
-
-        mode = 'xb' if header else 'r+b'
-        with (self.folder / 'frames.csv').open(mode, buffering=0) as index:
-            # A failed append may also have lost its rollback. Trim back to
-            # the last newline so retries preserve previously committed rows.
-            start = 0 if header else _index_append_offset(index)
-
-            try:
-                if index.write(record) != len(record):
-                    raise OSError('Incomplete frame index write.')
-            except OSError as error:
-                try:
-                    index.truncate(start)
-                except OSError as rollback:
-                    msg = (
-                        f'{error}. Could not roll back the index: {rollback}'
-                    )
-                    raise OSError(msg) from error
-                raise
+        mode = 'x' if header else 'a'
+        with (self.folder / 'frames.csv').open(
+            mode,
+            encoding='utf-8',
+            newline='',
+        ) as index:
+            csv.writer(index).writerow(row)
 
     def _append_frame_row(self, metadata):
         fields = {**metadata, 'interframe_us': self._interframe_us}

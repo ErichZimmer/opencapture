@@ -3,9 +3,9 @@ import os
 import time
 from collections import deque
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 from urllib.parse import unquote
 
 import numpy as np
@@ -18,6 +18,7 @@ from ..validation import ProjectError, gentl_identity
 from .camera import (
     DEFAULT_DRAIN_TIMEOUT,
     CameraAdapter,
+    CameraStream,
     Frame,
     StreamEvent,
     sensor_requested,
@@ -882,7 +883,7 @@ class GenICamAdapter(CameraAdapter):
         return GenTLStream(self, assignment, roles, cancelled)
 
 
-class GenTLStream:
+class GenTLStream(CameraStream):
     """
     CameraStream implementation backed by a GenICamAdapter and GenTL buffer.
     """
@@ -893,16 +894,15 @@ class GenTLStream:
         self,
         adapter: GenICamAdapter,
         assignment: dict,
-        roles,
-        cancelled=None,
+        roles: Sequence[str],
+        cancelled: Event | None = None,
     ) -> None:
         sensor_requested(assignment)
+        super().__init__(assignment['alias'], assignment['serial'])
         self.adapter = adapter
         self.assignment = assignment
         self.roles = roles
         self.cancelled = cancelled
-        self.slot = assignment['alias']
-        self.serial = assignment['serial']
         self.owns_session = adapter.acquirer is None
         self.piv_burst = (
             assignment.get('shutter_mode') == 'piv_adjustable'
@@ -910,7 +910,6 @@ class GenTLStream:
         )
         self.burst_count = len(roles) if self.piv_burst else 1
         self.checkpoint = None
-        self.reader = None
         self.events = deque()
         self.diagnostics = {'overtrigger_supported': False, 'settings': {}}
         self.event_token = None
@@ -1165,14 +1164,6 @@ class GenTLStream:
     def read_event(self) -> StreamEvent | None:
         return self.events.popleft() if self.events else None
 
-    def begin_read(self):
-        if self.reader is None:
-            self.reader = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix=self.slot,
-            )
-        return self.reader.submit(self.read)
-
     def _chunk_count(self):
         nodes = self.adapter.nodes
         selector = self.adapter.optional('ChunkCounterSelector')
@@ -1194,57 +1185,8 @@ class GenTLStream:
         finally:
             selector.value = previous
 
-    def _frame(self, buffer):
-        pixels = _copy_image(buffer, self.output)
-        frame_id = _buffer_info(buffer, 'frame_id')
-        timestamp = _buffer_info(buffer, 'timestamp')
-
-        if self.piv_burst and self.identifies_trigger_edges:
-            expected_edge = (
-                self.last_edge + 1
-                if self.burst_phase == 0
-                else self.last_edge
-            )
-            edge = expected_edge
-            if self.counter_source:
-                try:
-                    count = self._chunk_count()
-                    if self.baseline is None:
-                        self.baseline = count - 1
-                    edge = count - self.baseline
-                except Exception as error:
-                    self.intact = False
-                    self.events.append(StreamEvent.OVERFLOW)
-                    self.diagnostics['counter_error'] = str(error)
-
-            if edge != expected_edge:
-                self.intact = False
-                gap = edge > expected_edge
-                event = (
-                    StreamEvent.INPUT_GAP if gap else StreamEvent.OVERFLOW
-                )
-                self.events.append(event)
-            elif _frame_id_skipped(self.last_id, frame_id, buffer):
-                self.intact = False
-                self.events.append(StreamEvent.OVERFLOW)
-
-            self.last_id = frame_id
-            self.last_edge = max(self.last_edge, edge)
-            phase = self.burst_phase
-            self.burst_phase = (self.burst_phase + 1) % self.burst_count
-            self.frame_count += 1
-            if not self.intact:
-                return Frame(None, None, pixels, frame_id, timestamp)
-
-            return Frame(
-                edge,
-                self.roles[phase],
-                pixels,
-                frame_id,
-                timestamp,
-            )
-
-        edge = self.last_edge + 1
+    def _advance_edge(self, expected_edge, frame_id, buffer):
+        edge = expected_edge
         if self.counter_source:
             try:
                 count = self._chunk_count()
@@ -1256,9 +1198,9 @@ class GenTLStream:
                 self.events.append(StreamEvent.OVERFLOW)
                 self.diagnostics['counter_error'] = str(error)
 
-        if edge != self.last_edge + 1:
+        if edge != expected_edge:
             self.intact = False
-            gap = self.identifies_trigger_edges and edge > self.last_edge + 1
+            gap = self.identifies_trigger_edges and edge > expected_edge
             event = StreamEvent.INPUT_GAP if gap else StreamEvent.OVERFLOW
             self.events.append(event)
         elif _frame_id_skipped(self.last_id, frame_id, buffer):
@@ -1268,6 +1210,34 @@ class GenTLStream:
         self.last_id = frame_id
         self.last_edge = max(self.last_edge, edge)
         self.frame_count += 1
+        return edge
+
+    def _frame(self, buffer):
+        pixels = _copy_image(buffer, self.output)
+        frame_id = _buffer_info(buffer, 'frame_id')
+        timestamp = _buffer_info(buffer, 'timestamp')
+
+        if self.piv_burst and self.identifies_trigger_edges:
+            expected_edge = (
+                self.last_edge + 1
+                if self.burst_phase == 0
+                else self.last_edge
+            )
+            edge = self._advance_edge(expected_edge, frame_id, buffer)
+            phase = self.burst_phase
+            self.burst_phase = (self.burst_phase + 1) % self.burst_count
+            if not self.intact:
+                return Frame(None, None, pixels, frame_id, timestamp)
+
+            return Frame(
+                edge,
+                self.roles[phase],
+                pixels,
+                frame_id,
+                timestamp,
+            )
+
+        edge = self._advance_edge(self.last_edge + 1, frame_id, buffer)
         if not self.intact:
             return Frame(None, None, pixels, frame_id, timestamp)
 
@@ -1336,10 +1306,6 @@ class GenTLStream:
         self.finish_by(time.monotonic() + DEFAULT_DRAIN_TIMEOUT)
 
     def close(self) -> None:
-        if self.reader is not None:
-            self.reader.shutdown()
-            self.reader = None
-
         acquirer = self.adapter.acquirer
         if acquirer is None:
             self.adapter.close()

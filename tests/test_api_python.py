@@ -23,7 +23,6 @@ from opencapture.acquisition import (
     RunSnapshot,
 )
 from opencapture.acquisition.buffer import CaptureBuffer, MIB
-from opencapture.acquisition.simulated import SimulatedDevices
 from opencapture.adapters import (
     CameraAdapter,
     StreamEvent,
@@ -48,6 +47,7 @@ from opencapture.experiment import (
 from opencapture.profiles.library import ProfileLibrary
 from opencapture.user_state import STARTER, UserState
 from opencapture.validation import ProjectError
+from tests.fakes import FakeDevices
 
 
 PACKAGE_DIR = STARTER.parent
@@ -727,7 +727,7 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
         with self.assertRaises(ValueError):
             dataset.validate_pixels('cam7', frame)
 
-    def test_write_yaml_report_matches_and_closed_guard(self) -> None:
+    def test_write_yaml_and_closed_guard(self) -> None:
         plan = resolve_experiment(_base_experiment_document(), self.roots)
         dataset = RunDataset(plan, self.roots)
 
@@ -736,18 +736,20 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
             dataset.write_yaml('experiment.yaml', plan.as_dict())
 
         report = {'schema_version': 1, 'outcome': 'success', 'samples': 2}
-        self.assertFalse(dataset.report_matches(report))
         dataset.write_yaml('run.yaml', report)
-        self.assertTrue(dataset.report_matches(report))
-        self.assertFalse(
-            dataset.report_matches({**report, 'outcome': 'abort'})
+        saved_report = _load_yaml(
+            (dataset.folder / 'run.yaml').read_text(encoding='utf-8')
         )
+        self.assertEqual(saved_report, report)
 
         dataset.close()
         self.assertTrue(dataset.closed)
-        updated_report = {**report, 'outcome': 'success'}
+        updated_report = {**report, 'outcome': 'abort'}
         dataset.write_yaml('run.yaml', updated_report)
-        self.assertTrue(dataset.report_matches(updated_report))
+        saved_updated = _load_yaml(
+            (dataset.folder / 'run.yaml').read_text(encoding='utf-8')
+        )
+        self.assertEqual(saved_updated, updated_report)
 
         with self.assertRaises(ValueError):
             dataset.write_yaml('experiment.yaml', plan.as_dict())
@@ -762,87 +764,14 @@ class TestDatasetAPI(_IsolatedEnvTestCase):
                 exposure_role='A',
             )
 
-    def test_reconcile_writes_recovery_and_idempotency(self) -> None:
-        doc = _base_experiment_document()
-        doc['capture']['mode'] = 'single_exposure'
-        doc['capture']['samples'] = 3
-        doc['capture']['interframe_us'] = None
-        plan = resolve_experiment(doc, self.roots)
-        dataset = RunDataset(plan, self.roots)
-
-        pixels = np.array([[1, 2], [3, 4]], dtype=np.uint8)
-        dataset.save_frame(
-            pixels,
-            camera_slot='cam0',
-            acquisition_order=1,
-            sample=1,
-            exposure_role='single_exposure',
-            device_frame_id=10,
-            device_timestamp_ticks=100,
-        )
-        dataset.save_frame(
-            pixels + 1,
-            camera_slot='cam0',
-            acquisition_order=2,
-            sample=2,
-            exposure_role='single_exposure',
-            device_frame_id=11,
-            device_timestamp_ticks=200,
-        )
-
-        # Simulate an interrupted index append: drop row 2 and leave a partial
-        # line while frame 2's TIFF remains published on disk.
-        index_path = dataset.folder / 'frames.csv'
-        lines = index_path.read_bytes().splitlines(keepends=True)
-        index_path.write_bytes(b''.join(lines[:2]) + b'images/cam0_partial')
-
-        outstanding = [
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 1,
-                'sample': 1,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 10,
-                'device_timestamp_ticks': 100,
-            },
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 2,
-                'sample': 2,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 11,
-                'device_timestamp_ticks': 200,
-            },
-            {
-                'camera_slot': 'cam0',
-                'acquisition_order': 3,
-                'sample': 3,
-                'exposure_role': 'single_exposure',
-                'device_frame_id': 12,
-                'device_timestamp_ticks': 300,
-            },
-        ]
-
-        first = dataset.reconcile_writes(outstanding)
-        self.assertEqual(first, ({'cam0': 2}, 2, {('cam0', 3)}))
-        self.assertIsNotNone(dataset.first_image)
-
-        _, rows_after_first = _read_csv_rows(index_path)
-        self.assertEqual(len(rows_after_first), 2)
-
-        second = dataset.reconcile_writes(outstanding)
-        self.assertEqual(second, first)
-        _, rows_after_second = _read_csv_rows(index_path)
-        self.assertEqual(len(rows_after_second), 2)
-
 
 class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
     def _controller(self, *, start_timeout: float = 5.0):
         return AcquisitionController(
             self.roots,
-            SimulatedDevices,
+            FakeDevices,
             lock_path=self.tmp / 'controller.lock',
-            capture_source='simulated',
+            capture_source='hardware',
             start_timeout=start_timeout,
         )
 
@@ -903,12 +832,9 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                 self.assertFalse(final.uses_project)
                 self.assertEqual(final.completed_samples, 3)
                 self.assertEqual(final.samples, 3)
-                self.assertFalse(final.cleanup_required)
-                self.assertFalse(final.report_pending)
                 self.assertTrue(final.terminal_confirmed)
                 self.assertEqual(final.faults, ())
                 self.assertEqual(final.buffered_frames, 0)
-                self.assertIsNotNone(final.first_image)
 
                 counts = final.cameras[0]
                 self.assertIsInstance(counts, CameraCounts)
@@ -932,7 +858,7 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
                     (run_dir / 'run.yaml').read_text(encoding='utf-8')
                 )
                 self.assertEqual(report['outcome'], 'success')
-                self.assertEqual(report['capture_source'], 'simulated')
+                self.assertEqual(report['capture_source'], 'hardware')
                 self.assertNotIn('review_pending', report)
 
                 columns, rows = _read_csv_rows(run_dir / 'frames.csv')
@@ -995,7 +921,7 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
         self.assertIn('unpaired_000001.tif', rows[0]['path'])
 
     def test_physical_start_ignores_short_software_start_timeout(self) -> None:
-        # SimulatedDevices waits 0.2 s before physical start; start_timeout of
+        # FakeDevices waits 0.2 s before physical start; start_timeout of
         # 0.1 s must only govern device preparation, not physical waiting.
         controller = self._controller(start_timeout=0.1)
         plan = self._plan(
@@ -1083,9 +1009,6 @@ class TestAcquisitionControllerAPI(_IsolatedEnvTestCase):
             cameras=(counts,),
             faults=(),
             terminal_confirmed=True,
-            cleanup_required=False,
-            report_pending=False,
-            first_image=None,
             buffered_frames=0,
             discarded_frames=0,
         )
@@ -1131,12 +1054,11 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             state.verify()
         self.assertEqual(mismatch.exception.status, 409)
 
-    def test_profile_library_crud_and_revision_conflict(self) -> None:
+    def test_profile_library_crud(self) -> None:
         state = UserState(self.tmp / 'state')
         library = ProfileLibrary(state=state)
         initial = library.read()
 
-        self.assertGreaterEqual(initial['revision'], 1)
         self.assertTrue(initial['cameraProfiles'])
         self.assertTrue(initial['profiles'])
         self.assertTrue(initial['laserProfiles'])
@@ -1154,32 +1076,16 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         created = library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {'revision': initial['revision'], 'profile': payload},
+            {'profile': payload},
         )
-        self.assertEqual(created['revision'], initial['revision'] + 1)
         created_ids = {row['id'] for row in created['laserProfiles']}
         self.assertIn('laser-lab-diode', created_ids)
 
-        with self.assertRaises(ProjectError) as conflict:
-            library.change(
-                'laserProfiles',
-                'laser-lab-diode',
-                {
-                    'revision': initial['revision'],
-                    'profile': {**payload, 'name': 'Stale Update'},
-                },
-            )
-        self.assertEqual(conflict.exception.status, 409)
-
-        updated = library.change(
+        library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {
-                'revision': created['revision'],
-                'profile': {**payload, 'name': 'Lab Diode 532 Rev B'},
-            },
+            {'profile': {**payload, 'name': 'Lab Diode 532 Rev B'}},
         )
-        self.assertEqual(updated['revision'], created['revision'] + 1)
         updated_record = next(
             row
             for row in library.read()['laserProfiles']
@@ -1187,13 +1093,12 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         )
         self.assertEqual(updated_record['name'], 'Lab Diode 532 Rev B')
 
-        deleted = library.change(
+        library.change(
             'laserProfiles',
             'laser-lab-diode',
-            {'revision': updated['revision']},
+            {},
             delete=True,
         )
-        self.assertEqual(deleted['revision'], updated['revision'] + 1)
         remaining_ids = {row['id'] for row in library.read()['laserProfiles']}
         self.assertNotIn('laser-lab-diode', remaining_ids)
         self.assertGreaterEqual(state.verify(), 7)
@@ -1202,7 +1107,7 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             Path(os.environ['OPENCAPTURE_PROFILE_ROOT']),
             adapters=AdapterRegistry(state),
         )
-        self.assertGreaterEqual(standalone.read()['revision'], 1)
+        self.assertTrue(standalone.read()['cameraProfiles'])
 
     def test_adapter_registry_starter_and_custom_contracts(self) -> None:
         state = UserState(self.tmp / 'state')
@@ -1275,8 +1180,18 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             '    def _set_roi(self, roi, resolution):\n'
             '        self.applied_roi = (roi, resolution)\n\n'
             '    @property\n'
+            '    def exposure_us(self):\n'
+            '        return 100.0\n\n'
+            '    @property\n'
+            '    def exposure_limits(self):\n'
+            '        return (10.0, 100000.0)\n\n'
+            '    def _set_exposure(self, exposure_us):\n'
+            '        pass\n\n'
+            '    @property\n'
             '    def pixel_format(self):\n'
             '        return self.active_format\n\n'
+            '    def preview(self):\n'
+            '        return None\n\n'
             '    def create_stream(self, assignment, roles, cancelled=None):\n'
             '        return None\n\n'
             'camera_adapter = CustomCamera\n',
@@ -1299,10 +1214,10 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
             '    def load(self, clock_params, pulse_params):\n'
             '        self.transcript.append({"load": True})\n\n'
             '    def arm(self):\n'
-            '        self.state = "ARMED"\n\n'
+            '        self.state = "IDLE"\n\n'
             '    def start(self):\n'
             '        self.state = "RUNNING"\n\n'
-            '    def status(self):\n'
+            '    def _get_status(self):\n'
             '        return self.state\n\n'
             '    def stop(self):\n'
             '        self.stop_calls += 1\n'
@@ -1349,10 +1264,37 @@ class TestAdaptersProfilesStateAndAssetsAPI(_IsolatedEnvTestCase):
         self.assertIsInstance(sync.capabilities(), SynchronizerCapabilities)
         with sync.open('custom:S1') as connected:
             self.assertEqual(connected.identity, 'CustomSync custom:S1')
+            self.assertEqual(connected.get_status(), 'IDLE')
+            connected.start()
+            self.assertEqual(connected.get_status(), 'RUNNING')
+            connected.state = 'BOGUS'
+            with self.assertRaises(ValueError):
+                connected.get_status()
             self.assertFalse(hasattr(connected, 'disarm_sequence'))
             self.assertEqual(connected.stop(), 'IDLE')
             self.assertEqual(connected.stop_calls, 1)
         self.assertEqual(sync.closed_status, 'IDLE')
+
+        from unittest.mock import patch
+
+        from opencapture.adapters.opensync import OpenSyncAdapter
+
+        opensync = OpenSyncAdapter()
+        expected_map = {
+            'IDLE': 'IDLE',
+            'ABORTED': 'IDLE',
+            'ARMING': 'RUNNING',
+            'RUNNING': 'RUNNING',
+            'DISARMING': 'RUNNING',
+            'ABORT_REQUESTED': 'RUNNING',
+            'ABORTING': 'RUNNING',
+        }
+        for raw, normalized in expected_map.items():
+            with patch.object(opensync, '_get_raw_status', return_value=raw):
+                self.assertEqual(opensync.get_status(), normalized)
+        with patch.object(opensync, '_get_raw_status', return_value='UNKNOWN'):
+            with self.assertRaises(ValueError):
+                opensync.get_status()
 
         class _FailingSync(sync_cls):
             def connect(self, device_id):
@@ -1435,17 +1377,25 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
                 )
         self.assertEqual(exit_info.exception.code, 2)
 
-    def test_cli_run_simulate_creates_finalized_dataset(self) -> None:
+    def test_cli_run_creates_finalized_dataset(self) -> None:
+        from unittest.mock import patch
+
         yaml_path = self._write_fast_experiment()
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            patch(
+                'opencapture.acquisition.hardware.HardwareDevices',
+                FakeDevices,
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             code = main(
                 [
                     'run',
                     str(yaml_path),
-                    '--simulate',
                     '--projects',
                     str(self.dest),
                 ]
@@ -1465,7 +1415,7 @@ class TestCLIPublicAPI(_IsolatedEnvTestCase):
         )
         self.assertEqual(report['outcome'], 'success')
         self.assertEqual(report['completed_samples'], 2)
-        self.assertEqual(report['capture_source'], 'simulated')
+        self.assertEqual(report['capture_source'], 'hardware')
 
         columns, rows = _read_csv_rows(run_dir / 'frames.csv')
         self.assertEqual(columns, EXPECTED_INDEX_COLUMNS)

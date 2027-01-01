@@ -1,22 +1,19 @@
 import hashlib
-import logging
 import os
 import re
 import stat
-import tempfile
+import threading
 from pathlib import Path
 
 from .profiles.definitions import PROFILE_CATEGORIES
 from .projects._records import (
     MAX_RECORD_BYTES,
-    STATE_TEMP_PREFIX,
     contained_path,
     decode_record,
     encode_record,
     write_bytes,
     write_record,
 )
-from .projects.folders import storage_lock
 from .validation import ADAPTER_ID, ProjectError
 
 
@@ -38,7 +35,6 @@ MANIFEST = 'manifest.json'
 PROFILES_MANIFEST = 'profiles-manifest.json'
 MAX_MANIFEST_BYTES = 8 * MAX_RECORD_BYTES
 
-_LOG = logging.getLogger(__name__)
 _FILE_STEM = r'[a-z0-9][a-z0-9_-]{0,109}'
 _SHA256_DIGEST = re.compile(r'[0-9a-f]{64}')
 _FORBIDDEN_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]')
@@ -96,10 +92,6 @@ def state_path(root: Path, relative_file: str) -> Path:
 def file_digest(path: Path) -> str:
     regular_file(path)
     with path.open('rb') as source:
-        # Windows prevents a read across the locked byte even in an empty file.
-        if os.fstat(source.fileno()).st_size == 0:
-            return hashlib.sha256(b'').hexdigest()
-
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
@@ -129,26 +121,6 @@ def _check_adapter_details(manifest, adapters):
         name = record.get('name') if isinstance(record, dict) else None
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProjectError(msg, 409)
-
-
-def _check_pending_update(pending, files, manifest_name, profile_prefix):
-    msg = 'Invalid pending OpenCapture file update.'
-    if not isinstance(pending, dict):
-        raise ProjectError(msg, 409)
-
-    file = pending.get('file')
-    profile_path = rf'{re.escape(profile_prefix)}{_FILE_STEM}\.json'
-    adapter_path = rf'adapters/{_FILE_STEM}\.py'
-    allowed_path = rf'(?:{profile_path}|{adapter_path})'
-
-    if (
-        not isinstance(file, str)
-        or not re.fullmatch(allowed_path, file)
-        or file in files
-        or file == manifest_name
-        or not _valid_digest(pending.get('sha256'))
-    ):
-        raise ProjectError(msg, 409)
 
 
 def _checked_manifest(path, profile_prefix):
@@ -220,14 +192,6 @@ def _checked_manifest(path, profile_prefix):
 
             seen_paths.add(file)
 
-    if 'pending' in manifest:
-        _check_pending_update(
-            manifest['pending'],
-            files,
-            path.name,
-            profile_prefix,
-        )
-
     return manifest
 
 
@@ -280,9 +244,8 @@ class UserState:
     """
     Integrity-checked local app-data store for profiles, adapters, and index.
 
-    Tracks every managed file beneath ``root`` in a SHA-256 manifest,
-    serializes updates with an external file lock, and recovers journaled
-    staged or retired files after an interrupted write.
+    Tracks every managed file beneath ``root`` in a SHA-256 manifest and
+    serializes updates with an in-process lock.
 
     Parameters
     ----------
@@ -293,8 +256,8 @@ class UserState:
         When ``True``, manage only profile JSON files directly under
         ``root`` using ``profiles-manifest.json``.
     initialize : bool, optional
-        When ``True``, create ``root`` if absent, seed starter defaults on
-        first launch, and recover any pending update journal.
+        When ``True``, create ``root`` if absent and seed starter defaults on
+        first launch.
 
     Attributes
     ----------
@@ -324,15 +287,7 @@ class UserState:
             PROFILES_MANIFEST if profiles_only else MANIFEST
         )
         self.staging_dir = None if profiles_only else self.root.parent
-
-        # Keep the lock outside the hashed tree so manifest replacement is
-        # atomic without creating an unindexed file inside self.root.
-        target = os.path.normcase(str(self.root / self.manifest_name))
-        lock_key = hashlib.sha256(os.fsencode(target)).hexdigest()
-        lock_path = (
-            Path(tempfile.gettempdir()) / f'opencapture-state-{lock_key}.lock'
-        )
-        self.lock = storage_lock(lock_path)
+        self.lock = threading.RLock()
 
         if not initialize:
             return
@@ -340,45 +295,15 @@ class UserState:
         self.root.mkdir(parents=True, exist_ok=True)
         with self.lock:
             if not self._manifest_path().exists():
-                self._clear_staged_writes()
                 self._initialize(profiles_only)
             else:
-                manifest = self.manifest()
-                self._clear_staged_writes(manifest['files'])
-                self.finish_pending(manifest)
+                self.manifest()
 
     def _manifest_path(self):
         return contained_path(self.root, self.manifest_name)
 
     def manifest(self) -> dict:
         return _checked_manifest(self._manifest_path(), self.profile_prefix)
-
-    def manifest_for_update(self) -> dict:
-        manifest = self.manifest()
-        self.finish_pending(manifest)
-        return manifest
-
-    def _clear_staged_writes(self, indexed=()):
-        if self.staging_dir is None:
-            return
-
-        folders = (
-            self.root,
-            contained_path(self.root, 'profiles'),
-            contained_path(self.root, 'adapters'),
-            contained_path(self.root, 'projects'),
-        )
-        pattern = re.escape(STATE_TEMP_PREFIX) + r'[a-z0-9_]{8}'
-
-        for folder in folders:
-            for path in folder.glob(f'{STATE_TEMP_PREFIX}*'):
-                if not re.fullmatch(pattern, path.name):
-                    continue
-
-                file = path.relative_to(self.root).as_posix()
-                if file not in indexed:
-                    regular_file(path)
-                    path.unlink()
 
     def read(self, manifest: dict, file: str) -> tuple[Path, bytes]:
         return _verify_bytes(self.root, file, manifest['files'][file])
@@ -395,18 +320,11 @@ class UserState:
         Raises
         ------
         ProjectError
-            With status 409 if an update is pending, any indexed file is
-            missing or modified, or an unindexed file exists in the tree.
+            With status 409 if any indexed file is missing or modified, or
+            an unindexed file exists in the tree.
         """
         with self.lock:
             manifest = self.manifest()
-            if 'pending' in manifest:
-                msg = (
-                    'An interrupted update needs recovery. '
-                    'Start OpenCapture and verify again.'
-                )
-                raise ProjectError(msg, 409)
-
             expected = manifest['files']
             actual = _tree_files(self.root, self.manifest_name)
             missing_files = expected.keys() - actual
@@ -453,34 +371,24 @@ class UserState:
             staging_dir=self.staging_dir,
         )
 
-    def project_registry_lock(self):
+    def ensure_project_locations(self) -> None:
         directory = state_path(self.root, 'projects')
-        locks = state_path(self.root, 'projects/locks')
-        lock_file = 'projects/locks/registry.lock'
         locations = 'projects/locations.json'
-        seed_files = ((lock_file, b''), (locations, b'{}\n'))
 
         with self.lock:
-            manifest = self.manifest_for_update()
+            manifest = self.manifest()
+            if locations in manifest['files']:
+                return
+
             directory.mkdir(exist_ok=True)
-            locks.mkdir(exist_ok=True)
-            added = []
+            path = state_path(self.root, locations)
             try:
-                for name, contents in seed_files:
-                    if name in manifest['files']:
-                        continue
-                    with state_path(self.root, name).open('xb') as target:
-                        added.append(name)
-                        target.write(contents)
-
-                if added:
-                    self.update_manifest(manifest, added=added)
+                with path.open('xb') as target:
+                    target.write(b'{}\n')
+                self.update_manifest(manifest, added=(locations,))
             except (OSError, ProjectError):
-                for name in added:
-                    state_path(self.root, name).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
                 raise
-
-        return storage_lock(state_path(self.root, lock_file), persistent=True)
 
     def project_locations(self) -> dict:
         file = 'projects/locations.json'
@@ -493,7 +401,7 @@ class UserState:
         path = state_path(self.root, file)
 
         with self.lock:
-            manifest = self.manifest_for_update()
+            manifest = self.manifest()
             _, previous = self.read(manifest, file)
             write_record(path, locations, staging_dir=self.staging_dir)
             try:
@@ -503,8 +411,12 @@ class UserState:
                 raise
 
     def profile_file(self, kind: str, record: dict) -> tuple[str, bytes]:
-        identifier = re.sub(r'[^a-z0-9_-]+', '-', record['id'].lower())[:24]
-        relative_file = f'{self.profile_prefix}{kind}-{identifier}.json'
+        identifier = re.sub(r'[^a-z0-9_-]+', '-', record['id'].lower())[:64]
+        if identifier.startswith(f'{kind}-'):
+            stem = identifier
+        else:
+            stem = f'{kind}-{identifier}'
+        relative_file = f'{self.profile_prefix}{stem}.json'
         contents = encode_record({'type': kind, **record}, relative_file)
         return relative_file, contents
 
@@ -566,54 +478,8 @@ class UserState:
 
         if not destination.exists():
             write_bytes(destination, contents, staging_dir=self.staging_dir)
-        elif read_regular_file(destination) != contents:
-            # Preserve the existing file and index the starter under its
-            # content-derived name.
-            relative_file, _ = self._version_path(relative_file, contents)
-            self._stage(relative_file, contents)
 
         return relative_file
-
-    @staticmethod
-    def _version_path(file, contents):
-        stem, suffix = file.rsplit('.', 1)
-        digest = hashlib.sha256(contents).hexdigest()
-        return f'{stem}-{digest}.{suffix}', digest
-
-    def _stage(self, file, contents):
-        path = state_path(self.root, file)
-        if path.exists():
-            if read_regular_file(path) != contents:
-                msg = f'The existing copy of {file} has unexpected contents.'
-                raise ProjectError(msg, 409)
-            return
-
-        write_bytes(path, contents, staging_dir=self.staging_dir)
-
-    def finish_pending(self, manifest: dict) -> None:
-        pending = manifest.pop('pending', None)
-        if not pending:
-            return
-
-        file = pending['file']
-        path = state_path(self.root, file)
-        retained = ()
-        if path.exists():
-            if file_digest(path) != pending['sha256']:
-                msg = f'An interrupted update left a modified file at {file}.'
-                raise ProjectError(msg, 409)
-
-            try:
-                path.unlink()
-            except OSError as error:
-                _LOG.warning(
-                    'Retaining %s in the OpenCapture manifest: %s',
-                    file,
-                    error,
-                )
-                retained = (file,)
-
-        self.update_manifest(manifest, added=retained)
 
     def replace(
         self,
@@ -624,73 +490,33 @@ class UserState:
         contents: bytes | None,
     ) -> None:
         previous = entries.get(identifier)
-        updated = None
-        prepared = self.manifest()
-
         if previous is not None:
-            self.read(prepared, previous)
+            self.read(manifest, previous)
 
-        try:
-            if contents is None:
-                del entries[identifier]
-            else:
-                updated = self._stage_update(
-                    prepared,
-                    previous,
-                    file,
-                    contents,
-                )
-                entries[identifier] = updated
+        if contents is None:
+            del entries[identifier]
+            state_path(self.root, previous).unlink(missing_ok=True)
+            self.update_manifest(manifest, removed=(previous,))
+            return
 
-            retired = (previous,) if previous and previous != updated else ()
-            if retired:
-                manifest['pending'] = {
-                    'file': previous,
-                    'sha256': prepared['files'][previous],
-                }
-
-            added = (updated,) if updated else ()
-            self.update_manifest(manifest, added=added, removed=retired)
-        except Exception:
-            if 'pending' in prepared:
-                try:
-                    self.finish_pending(self.manifest())
-                except (OSError, ProjectError):
-                    _LOG.warning(
-                        'An OpenCapture state update will finish on restart.',
-                        exc_info=True,
-                    )
-            raise
-
-        self.finish_pending(manifest)
-
-    def _stage_update(self, manifest, previous, file, contents):
-        updated, digest = self._version_path(file, contents)
+        target = previous or file
         groups = [manifest['adapters'], *manifest['profiles'].values()]
-        already_mapped = any(updated in group.values() for group in groups)
-
-        if updated != previous and already_mapped:
+        already_mapped = any(target in group.values() for group in groups)
+        if target != previous and already_mapped:
             msg = (
-                f'The managed file {updated} is already mapped to '
+                f'The managed file {target} is already mapped to '
                 'another entry.'
             )
             raise ProjectError(msg, 409)
 
-        if updated not in manifest['files']:
-            if state_path(self.root, updated).exists():
-                msg = (
-                    f'The managed file {updated} is already present '
-                    'without an index.'
-                )
-                raise ProjectError(msg, 409)
+        destination = state_path(self.root, target)
+        if target != previous and destination.exists():
+            msg = (
+                f'The managed file {target} is already present '
+                'without an index.'
+            )
+            raise ProjectError(msg, 409)
 
-            # Record the staged file before writing it so restart can discard
-            # an orphan if the process terminates before commit.
-            manifest['pending'] = {
-                'file': updated,
-                'sha256': digest,
-            }
-            self.update_manifest(manifest)
-
-        self._stage(updated, contents)
-        return updated
+        write_bytes(destination, contents, staging_dir=self.staging_dir)
+        entries[identifier] = target
+        self.update_manifest(manifest, added=(target,))

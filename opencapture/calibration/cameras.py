@@ -3,7 +3,11 @@ from time import monotonic, sleep
 
 from PIL import Image
 
-from ..adapters.camera import StreamEvent, validate_frame_pixels
+from ..adapters.camera import (
+    StreamEvent,
+    sensor_requested,
+    validate_frame_pixels,
+)
 from ..adapters.registry import selected_camera
 from ..validation import ProjectError
 from .rig import SynchronizationLost
@@ -32,7 +36,6 @@ class CalibrationCameras:
         self.assignments = assignments
         self.registry = registry
         self.adapters = {}
-        self.sessions = {}
         self.streams = {}
         self.pending = {}
         self.drained = set()
@@ -50,9 +53,8 @@ class CalibrationCameras:
             adapter_id = assignment['profile']['adapter']
             adapter = selected_camera(adapter_id, self.registry)()
             self.adapters[device] = adapter
-            session = adapter.open(assignment)
-            session.__enter__()
-            self.sessions[device] = session
+            sensor_requested(assignment)
+            adapter.connect(assignment)
             adapter.configure_output(assignment)
 
     def exposures(self) -> dict:
@@ -68,13 +70,8 @@ class CalibrationCameras:
         }
 
     def set_exposures(self, values: dict) -> None:
-        with ExitStack() as rollback:
-            for device, value in values.items():
-                adapter = self.adapters[device]
-                rollback.callback(adapter.set_exposure, adapter.exposure_us)
-                adapter.set_exposure(value)
-
-            rollback.pop_all()
+        for device, value in values.items():
+            self.adapters[device].set_exposure(value)
 
     def preview(self, device: str):
         return self.adapters[device].preview()
@@ -113,12 +110,7 @@ class CalibrationCameras:
                 raise ProjectError(msg)
 
             stream.arm()
-            identifies_edges = getattr(
-                stream,
-                'identifies_trigger_edges',
-                False,
-            )
-            if len(cameras) > 1 and not identifies_edges:
+            if len(cameras) > 1 and not stream.identifies_trigger_edges:
                 msg = (
                     f'{stream.serial} cannot identify common triggers on '
                     f'{line} for multi-camera calibration.'
@@ -126,9 +118,7 @@ class CalibrationCameras:
                 raise ProjectError(msg)
 
         for stream in self.streams.values():
-            verify = getattr(stream, 'verify_ready', None)
-            if verify is not None:
-                verify()
+            stream.verify_ready()
 
         self.next_counter_check = monotonic()
 
@@ -136,8 +126,10 @@ class CalibrationCameras:
         if event is StreamEvent.DISCONNECTED:
             msg = f'Camera {stream.serial} disconnected.'
             raise RuntimeError(msg)
+        
         if event is not None:
             label = event.value.replace('_', ' ')
+
             msg = f'{stream.slot} reported {label}.'
             raise SynchronizationLost(msg)
 
@@ -155,6 +147,7 @@ class CalibrationCameras:
             if not self.finishing:
                 msg = f'{stream.slot} stopped grabbing.'
                 raise RuntimeError(msg)
+            
             self.drained.add(device)
             return
 
@@ -190,10 +183,12 @@ class CalibrationCameras:
             self._poll_stream(device, stream)
 
         if len(self.pending) == len(self.streams) and self.pending:
-            frames, self.pending = self.pending, {}
+            frames = self.pending
+            self.pending = {}
             identity = f'{self.epoch}/{self.expected}'
             self.expected += 1
             self.deadline = None
+
             return identity, frames
 
         if self.pending and self.drained:
@@ -221,8 +216,7 @@ class CalibrationCameras:
             if device in self.drained:
                 continue
 
-            count = getattr(stream, 'counted_input_edges', None)
-            edges = count() if count is not None else None
+            edges = stream.counted_input_edges()
             if edges is not None and edges >= self.expected:
                 return True
 
@@ -246,16 +240,10 @@ class CalibrationCameras:
         self.finishing = True
 
         for stream in self.streams.values():
-            cutoff = getattr(stream, 'stop_accepting_triggers', None)
-            if cutoff is not None:
-                cutoff()
+            stream.stop_accepting_triggers()
 
         for stream in self.streams.values():
-            finish_by = getattr(stream, 'finish_by', None)
-            if finish_by is None:
-                stream.finish()
-            else:
-                finish_by(deadline)
+            stream.finish_by(deadline)
 
         while len(self.drained) < len(self.streams):
             expired = monotonic() >= deadline
@@ -266,16 +254,14 @@ class CalibrationCameras:
                 if expired:
                     msg = 'Timed out draining the calibration cameras.'
                     raise SynchronizationLost(msg)
-                sleep(0.002)
 
-    def _close_session(self, device):
-        session = self.sessions.pop(device, None)
-        if session is None:
-            self.adapters[device].close()
-        else:
-            session.__exit__(None, None, None)
+                polling_tim_s = 0.002
+                sleep(polling_tim_s)
 
-        del self.adapters[device]
+    def _close_adapter(self, device):
+        adapter = self.adapters.pop(device, None)
+        if adapter is not None:
+            adapter.close()
 
     def close(self) -> None:
         try:
@@ -283,6 +269,6 @@ class CalibrationCameras:
         finally:
             # A failed stream may still own callbacks on its borrowed camera.
             with ExitStack() as cleanup:
-                for device in self.adapters:
+                for device in list(self.adapters):
                     if device not in self.streams:
-                        cleanup.callback(self._close_session, device)
+                        cleanup.callback(self._close_adapter, device)

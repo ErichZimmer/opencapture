@@ -29,6 +29,7 @@ def _display_frame(projects, image, *, project, slot, autoscale=False):
         sensor_bits=bits,
         autoscale=autoscale,
     )
+
     return send_file(encoded, mimetype='image/png', max_age=0)
 
 
@@ -51,6 +52,7 @@ class _CalibrationAPI:
         data = self.payload()
         object_fields(data, ('retain',))
         retain = data.get('retain', True)
+
         return jsonify(self.service.open(project, token, retain=retain))
 
     def status(self, project, token):
@@ -71,6 +73,7 @@ class _CalibrationAPI:
             autoscale=autoscale_flag(request.args),
         )
         response.cache_control.no_store = True
+        
         return response
 
     def frame(self, project, token, slot):

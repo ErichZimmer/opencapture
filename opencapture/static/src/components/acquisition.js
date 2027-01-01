@@ -1,5 +1,4 @@
 import {request} from '../api.js';
-import {applyAutoscaleParam} from '../preferences.js';
 import {button, element} from './controls.js';
 import {createDialog, showError} from './dialog.js';
 
@@ -59,13 +58,15 @@ export async function showPiv(trigger) {
     }
 }
 
-export function bindCapture(element, primary, saveAcquisition, refreshSavedImages) {
+export function bindCapture(
+    element,
+    primary,
+    saveAcquisition,
+    refreshSavedImages,
+    onStateChange
+) {
     const panel = element.querySelector('#capture-progress');
-    const repairs = document.createElement('div');
-    panel.after(repairs);
     const state = element.querySelector('#capture-state');
-    const folder = element.querySelector('#capture-folder');
-    const image = element.querySelector('#capture-image');
     const stop = element.querySelector('#capture-stop');
     let project;
     let active;
@@ -78,93 +79,29 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
             stopError = '';
         }
 
-        panel.hidden = !run;
         active = run;
-        const running = run && run.state !== 'Finalized';
-        const needsCleanup = run?.cleanup_required || run?.report_pending;
+        const running = Boolean(run && run.state !== 'Finalized');
         const draining = running && (run.stop_requested || run.state === 'Draining');
         const stopping = requestingStop || draining;
 
-        stop.hidden = !running && !needsCleanup;
+        panel.hidden = !running;
+        stop.hidden = !running;
         stop.disabled = Boolean(stopping);
-        stop.textContent = needsCleanup ? 'Retry cleanup' : 'Stop Capture';
-        if (stopping) {
-            stop.textContent = 'Stopping…';
-        }
+        stop.textContent = stopping ? 'Stopping…' : 'Stop Capture';
 
         primary.textContent = stop.hidden ? 'Start Capture' : stop.textContent;
         primary.title = stop.hidden
             ? 'Save project settings and start a finite capture with Save TIFFs selected'
             : stop.textContent;
         primary.disabled = stop.hidden ? false : stop.disabled;
-        if (!run) {
+        onStateChange?.(running);
+        if (!running) {
+            state.textContent = '';
             return;
         }
 
         state.textContent = [stopping && 'Stopping', progressText(run), stopError]
             .filter(Boolean).join(' · ');
-        folder.textContent = run.output_directory ?? '';
-        image.hidden = !run.image_folder;
-        if (run.image_folder) {
-            const path = '/api/projects/' + encodeURIComponent(project.id) + '/file';
-            const target = applyAutoscaleParam(
-                new URL(path + '?view=1&folder=' + encodeURIComponent(run.image_folder), location.origin)
-            );
-            image.href = target.pathname + target.search;
-        }
-    }
-
-    function drawRepairs(current, path) {
-        repairs.replaceChildren();
-
-        function addRetry(label, url, title) {
-            const retry = button(
-                label,
-                async function retryCleanup() {
-                    retry.disabled = true;
-                    try {
-                        await request(url, 'POST', {});
-                        await restore();
-                    } catch (error) {
-                        retry.disabled = false;
-                        await showError(title, error, retry);
-                    }
-                }
-            );
-            repairs.append(retry);
-        }
-
-        if (current.apply_cleanup_required) {
-            addRetry(
-                'Retry synchronizer cleanup',
-                path + '/apply/cleanup',
-                'Synchronizer cleanup remains pending'
-            );
-        }
-
-        for (const report of current.pending_reports ?? []) {
-            addRetry(
-                'Retry cleanup · ' + report.output_directory,
-                path + '/' + report.run_id + '/stop',
-                'Run report cleanup failed'
-            );
-        }
-    }
-
-    async function resolveSubmission(path, token, current) {
-        const url = path + '/' + token;
-        try {
-            return await request(url);
-        } catch (error) {
-            const competing = current && (current.state !== 'Finalized' || current.cleanup_required);
-            if (error.status !== 404 || !competing) {
-                throw error;
-            }
-
-            // Cancel the missing submission before adopting the other
-            // run. A delayed Start POST must observe this cancellation.
-            return await request(url + '/stop', 'POST', {});
-        }
     }
 
     async function restore() {
@@ -179,35 +116,16 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
                 return;
             }
 
-            drawRepairs(latest, path);
             let run = latest.run;
             if (token && run?.run_id !== token) {
-                run = await resolveSubmission(path, token, latest.run);
-                if (run?.run_id !== token) {
-                    throw new Error('The capture host did not confirm the run ID.');
+                run = await request(path + '/' + token);
+                if (version !== generation) {
+                    return;
                 }
             }
 
-            if (version !== generation) {
-                return;
-            }
-
-            if (token && run.state === 'Finalized') {
+            if (token && run?.state === 'Finalized') {
                 sessionStorage.removeItem(path);
-                if (latest.run?.run_id !== token && run.samples !== undefined) {
-                    const current = await request(path + '/current');
-                    if (version !== generation) {
-                        return;
-                    }
-
-                    drawRepairs(current, path);
-                    run = current.run ?? run;
-                } else if (
-                    latest.run
-                    && (latest.run.state !== 'Finalized' || latest.run.cleanup_required)
-                ) {
-                    run = latest.run;
-                }
                 void refreshSavedImages();
             }
 
@@ -220,13 +138,13 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
             }
         } catch (error) {
             if (version === generation) {
-                panel.hidden = false;
                 const awaiting = token && error.status === 404;
                 if (active) {
                     draw(active);
                 }
 
-                if (!awaiting) {
+                if (!awaiting && (token || (active && active.state !== 'Finalized'))) {
+                    panel.hidden = false;
                     state.textContent = [active && state.textContent, error.message]
                         .filter(Boolean).join(' · ');
                 }
@@ -236,29 +154,38 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         }
     }
 
-    async function stopCapture(event) {
-        if (stop.hidden || stop.disabled) {
+    async function stopCapture(run, trigger) {
+        if (run.stop_requested || run.state === 'Draining') {
             return;
         }
 
-        const trigger = event.currentTarget;
-        const token = active.run_id;
+        const confirmed = await confirmCaptureStop(trigger);
+        if (
+            !confirmed
+            || !active
+            || active.state === 'Finalized'
+            || active.run_id !== run.run_id
+        ) {
+            return;
+        }
+
+        const token = run.run_id;
         const version = ++generation;
         clearTimeout(timer);
         stopError = '';
         draw(active, true);
 
         try {
-            const run = await request(capturePath(project) + '/' + token + '/stop', 'POST', {});
+            const updated = await request(capturePath(project) + '/' + token + '/stop', 'POST', {});
             if (version !== generation) {
                 return;
             }
 
-            if (run?.run_id !== token) {
+            if (updated?.run_id !== token) {
                 throw new Error('The capture host did not confirm the run ID.');
             }
 
-            draw(run);
+            draw(updated);
             await restore();
         } catch (error) {
             if (version === generation) {
@@ -270,81 +197,44 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
         }
     }
 
-    // A save or status poll can change the action or run before release.
-    for (const control of [primary, stop]) {
-        let pointerPress;
-        let spacePress;
+    let checkingAction = false;
 
-        function selectedAction() {
-            return {
-                action: control.textContent,
-                runId: active?.run_id
-            };
+    async function handleCaptureToggle(event) {
+        const trigger = event.currentTarget;
+        if (!project || trigger.disabled || checkingAction) {
+            return;
         }
 
-        function matchesAction(press) {
-            return press?.action === control.textContent && press.runId === active?.run_id;
+        checkingAction = true;
+        let run = null;
+        try {
+            const latest = await request(capturePath(project) + '/current');
+            run = latest.run ?? null;
+        } catch (error) {
+            await showError('Could not check capture state', error, trigger);
+            return;
+        } finally {
+            checkingAction = false;
         }
 
-        control.addEventListener('pointerdown', function rememberPointer(event) {
-            pointerPress = {
-                ...selectedAction(),
-                pointerId: event.pointerId
-            };
-        });
+        draw(run);
+        if (run && run.state !== 'Finalized') {
+            await stopCapture(run, trigger);
+            return;
+        }
 
-        control.addEventListener('keydown', function guardCaptureKey(event) {
-            if (event.key === ' ' && !event.repeat) {
-                spacePress = selectedAction();
-            } else if (event.key === 'Enter' && event.repeat) {
-                event.preventDefault();
-            }
-        });
-
-        control.addEventListener('blur', function cancelSpace() {
-            spacePress = null;
-        });
-
-        control.addEventListener('keyup', function checkSpaceRelease(event) {
-            if (event.key !== ' ') {
-                return;
-            }
-
-            const selected = spacePress;
-            spacePress = null;
-            if (!matchesAction(selected)) {
-                event.preventDefault();
-            }
-        });
-
-        control.addEventListener('click', function actOnCapture(event) {
-            if (event.detail > 0 || event.pointerType) {
-                const selected = pointerPress;
-                pointerPress = null;
-                if (
-                    !matchesAction(selected)
-                    || (event.pointerId !== undefined && event.pointerId !== selected.pointerId)
-                ) {
-                    return;
-                }
-            }
-
-            if (!stop.hidden) {
-                return stopCapture(event);
-            }
-
-            // Keyboard activation can stop a run but must never start one.
-            if (control === primary && event.detail === 1 && !primary.disabled) {
-                return saveAcquisition(primary);
-            }
-        });
+        if (trigger === primary) {
+            await saveAcquisition(primary);
+        }
     }
+
+    primary.addEventListener('click', handleCaptureToggle);
+    stop.addEventListener('click', handleCaptureToggle);
 
     return {
         select: function selectProject(next) {
             generation++;
             project = next;
-            repairs.replaceChildren();
             if (!next) {
                 clearTimeout(timer);
                 draw(null);
@@ -370,10 +260,7 @@ export function bindCapture(element, primary, saveAcquisition, refreshSavedImage
                 const run = await request(
                     capturePath(next) + '/' + token,
                     'POST',
-                    {
-                        revision: next.revision,
-                        start: startMode
-                    }
+                    {start: startMode}
                 );
                 if (run?.run_id !== token) {
                     throw new Error('The capture host did not confirm the run ID.');
@@ -397,17 +284,11 @@ export async function showApply(project, start, trigger) {
     const result = await request(
         capturePath(project) + '/apply',
         'POST',
-        {
-            revision: project.revision,
-            start
-        }
+        {start}
     );
     const title = result.ready ? 'Synchronizer settings' : 'Project saved. Send failed.';
     const dialog = await createDialog(title, 'message', trigger);
-    const ready = result.source === 'simulated'
-        ? 'Simulated sequence ready'
-        : 'Timing sent to synchronizer';
-    dialog.body.append(element('p', 'oc-message', result.ready ? ready : result.error));
+    dialog.body.append(element('p', 'oc-message', result.ready ? 'Timing sent to synchronizer' : result.error));
 
     if (result.illumination) {
         dialog.body.append(element('p', 'oc-message', result.illumination));
@@ -436,19 +317,6 @@ export async function showApply(project, start, trigger) {
     }
 
     const close = button('Close', dialog.close);
-    if (result.cleanup_required) {
-        const retry = button('Retry cleanup', async function retryApplyCleanup() {
-            retry.disabled = true;
-            try {
-                await request(capturePath(project) + '/apply/cleanup', 'POST', {});
-                await dialog.close();
-            } catch (error) {
-                retry.disabled = false;
-                await showError('Synchronizer cleanup remains pending', error, retry);
-            }
-        });
-        dialog.footer.append(retry);
-    }
     dialog.footer.append(close);
     await dialog.show(close);
     return result.ready;
@@ -468,6 +336,28 @@ function formatRamGb(bytes) {
     const gb = bytes / (1024 ** 3);
     const digits = gb === 0 || gb >= 0.01 ? 2 : 4;
     return gb.toFixed(digits) + ' GB';
+}
+
+async function confirmCaptureStop(trigger) {
+    const dialog = await createDialog('Stop PIV capture', 'message', trigger);
+    dialog.body.append(
+        element('p', 'oc-message', 'Stop the running capture?')
+    );
+
+    let confirmed = false;
+    const cancel = button('Cancel', dialog.close);
+    const accept = button(
+        'OK',
+        function confirmStop() {
+            confirmed = true;
+            dialog.close();
+        },
+        'oc-button oc-primary'
+    );
+
+    dialog.footer.append(cancel, accept);
+    await dialog.showUntilClosed(accept);
+    return confirmed;
 }
 
 export async function confirmCaptureStart(project, trigger) {

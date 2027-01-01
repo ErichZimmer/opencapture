@@ -16,6 +16,7 @@ import opencapture
 from opencapture.app import create_app
 from opencapture.dataset import read_frame
 from opencapture.user_state import UserState
+from tests.fakes import EmptyInventory, FakeCalibrationRig, FakeDevices
 
 
 __all__ = [
@@ -54,7 +55,9 @@ class _HttpApiTestCase(unittest.TestCase):
         self.state = UserState(self.state_dir)
         self.app = create_app(
             self.projects_dir,
-            demo=True,
+            capture_rig=FakeCalibrationRig,
+            capture_devices=FakeDevices,
+            inventory=EmptyInventory(),
             user_state=self.state,
         )
         self.client = self.app.test_client()
@@ -211,7 +214,7 @@ class TestWorkspaceBasics(_HttpApiTestCase):
 
         missing_update = self.client.put(
             '/api/projects/no-such-project/settings',
-            json={'revision': 1, 'settings': {'notes': 'test'}},
+            json={'settings': {'notes': 'test'}},
         )
         self.assertEqual(missing_update.status_code, 404)
         self.assertIn('error', missing_update.get_json())
@@ -230,13 +233,10 @@ class TestProjectsLifecycle(_HttpApiTestCase):
 
         self.assertEqual(jet['project']['id'], 'jet-experiment')
         self.assertEqual(wake['project']['id'], 'wake-experiment')
-        self.assertTrue(jet['demo'])
-        self.assertTrue(wake['demo'])
 
         listed = self.client.get('/api/projects')
         self.assertEqual(listed.status_code, 200)
         index = listed.get_json()
-        self.assertTrue(index['demo'])
         self.assertEqual(index['defaultId'], 'jet-experiment')
         self.assertEqual(
             [row['id'] for row in index['projects']],
@@ -326,22 +326,16 @@ class TestProjectsLifecycle(_HttpApiTestCase):
     def test_update_project_sections_and_error_guards(self) -> None:
         workspace = self.open_sample('jet-experiment')
         project_id = workspace['project']['id']
-        rev = workspace['project']['revision']
-        profile_rev = workspace['profileRevision']
 
         layout_reject = self.client.put(
             f'/api/projects/{project_id}/settings',
-            json={
-                'revision': rev,
-                'settings': {'imageLayout': 'Per camera'},
-            },
+            json={'settings': {'imageLayout': 'Per camera'}},
         )
         self.assertEqual(layout_reject.status_code, 422)
 
         settings_resp = self.client.put(
             f'/api/projects/{project_id}/settings',
             json={
-                'revision': rev,
                 'settings': {
                     'operator': 'Dr. Researcher',
                     'experimentId': 'EXP-42',
@@ -351,16 +345,7 @@ class TestProjectsLifecycle(_HttpApiTestCase):
         )
         self.assertEqual(settings_resp.status_code, 200)
         workspace = settings_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(workspace['project']['operator'], 'Dr. Researcher')
-        stale_rev = rev
-        rev = workspace['project']['revision']
-
-        stale_resp = self.client.put(
-            f'/api/projects/{project_id}/settings',
-            json={'revision': stale_rev, 'settings': {'notes': 'stale'}},
-        )
-        self.assertEqual(stale_resp.status_code, 409)
 
         acquisition = {
             **workspace['project']['acquisition'],
@@ -370,28 +355,25 @@ class TestProjectsLifecycle(_HttpApiTestCase):
         }
         acq_resp = self.client.put(
             f'/api/projects/{project_id}/acquisition',
-            json={'revision': rev, 'acquisition': acquisition},
+            json={'acquisition': acquisition},
         )
         self.assertEqual(acq_resp.status_code, 200)
         workspace = acq_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(
             workspace['project']['acquisition']['sampleCount'],
             12,
         )
         self.assertFalse(workspace['project']['acquisition']['sendLive'])
-        rev = workspace['project']['revision']
 
         bad_prefs = self.client.put(
             f'/api/projects/{project_id}/preferences',
-            json={'revision': rev, 'preferences': ['not-a-dict']},
+            json={'preferences': ['not-a-dict']},
         )
         self.assertEqual(bad_prefs.status_code, 422)
 
         prefs_resp = self.client.put(
             f'/api/projects/{project_id}/preferences',
             json={
-                'revision': rev,
                 'preferences': {
                     'showFrameFilename': True,
                     'autoscaleImages': True,
@@ -400,22 +382,19 @@ class TestProjectsLifecycle(_HttpApiTestCase):
         )
         self.assertEqual(prefs_resp.status_code, 200)
         workspace = prefs_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertTrue(
             workspace['project']['preferences']['autoscaleImages']
         )
-        rev = workspace['project']['revision']
 
         bad_cal = self.client.put(
             f'/api/projects/{project_id}/calibration',
-            json={'revision': rev, 'calibration': 'invalid'},
+            json={'calibration': 'invalid'},
         )
         self.assertEqual(bad_cal.status_code, 422)
 
         cal_resp = self.client.put(
             f'/api/projects/{project_id}/calibration',
             json={
-                'revision': rev,
                 'calibration': {
                     'timing': 'triggered',
                     'retain': False,
@@ -428,9 +407,7 @@ class TestProjectsLifecycle(_HttpApiTestCase):
         )
         self.assertEqual(cal_resp.status_code, 200)
         workspace = cal_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(workspace['project']['calibration']['z'], 12.5)
-        rev = workspace['project']['revision']
 
         camera = workspace['project']['cameras'][0]
         roi_payload = {
@@ -442,29 +419,17 @@ class TestProjectsLifecycle(_HttpApiTestCase):
             'gainDb': 6,
             'sensorBinning': False,
         }
-        roi_no_profile = self.client.put(
-            f'/api/projects/{project_id}/roi',
-            json={'revision': rev, 'roi': roi_payload},
-        )
-        self.assertEqual(roi_no_profile.status_code, 422)
-
         roi_resp = self.client.put(
             f'/api/projects/{project_id}/roi',
-            json={
-                'revision': rev,
-                'profileRevision': profile_rev,
-                'roi': roi_payload,
-            },
+            json={'roi': roi_payload},
         )
         self.assertEqual(roi_resp.status_code, 200)
         workspace = roi_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(workspace['cameraFiles']['cam0']['exposureUs'], 450)
         self.assertEqual(
             workspace['cameraFiles']['cam0']['roi'],
             roi_payload['bounds'],
         )
-        rev = workspace['project']['revision']
 
         updated_cameras = [
             {
@@ -473,28 +438,16 @@ class TestProjectsLifecycle(_HttpApiTestCase):
                 'slot': 'cam0',
             },
         ]
-        cams_no_profile = self.client.put(
-            f'/api/projects/{project_id}/cameras',
-            json={'revision': rev, 'cameras': updated_cameras},
-        )
-        self.assertEqual(cams_no_profile.status_code, 422)
-
         cams_resp = self.client.put(
             f'/api/projects/{project_id}/cameras',
-            json={
-                'revision': rev,
-                'profileRevision': profile_rev,
-                'cameras': updated_cameras,
-            },
+            json={'cameras': updated_cameras},
         )
         self.assertEqual(cams_resp.status_code, 200)
         workspace = cams_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(
             workspace['project']['cameras'][0]['profileId'],
             'camera-aca2500-60um',
         )
-        rev = workspace['project']['revision']
 
         updated_sync = {
             **workspace['project']['synchronizer'],
@@ -511,23 +464,12 @@ class TestProjectsLifecycle(_HttpApiTestCase):
             ],
             'trigger': 'rising',
         }
-        sync_no_profile = self.client.put(
-            f'/api/projects/{project_id}/synchronizer',
-            json={'revision': rev, 'synchronizer': updated_sync},
-        )
-        self.assertEqual(sync_no_profile.status_code, 422)
-
         sync_resp = self.client.put(
             f'/api/projects/{project_id}/synchronizer',
-            json={
-                'revision': rev,
-                'profileRevision': profile_rev,
-                'synchronizer': updated_sync,
-            },
+            json={'synchronizer': updated_sync},
         )
         self.assertEqual(sync_resp.status_code, 200)
         workspace = sync_resp.get_json()
-        self.assertEqual(workspace['project']['revision'], rev + 1)
         self.assertEqual(workspace['assignedLaser']['id'], 'laser-openlds')
         self.assertEqual(
             workspace['project']['synchronizer']['trigger'],
@@ -536,7 +478,7 @@ class TestProjectsLifecycle(_HttpApiTestCase):
 
         unknown_section = self.client.put(
             f'/api/projects/{project_id}/nonexistent',
-            json={'revision': workspace['project']['revision']},
+            json={},
         )
         self.assertEqual(unknown_section.status_code, 404)
 
@@ -639,41 +581,19 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         }
         create_cam = self.client.put(
             '/api/profiles/cameraProfiles/custom-bench-cam',
-            json={'revision': rev, 'profile': custom_cam},
+            json={'profile': custom_cam},
         )
         self.assertEqual(create_cam.status_code, 200)
-        library = create_cam.get_json()
-        self.assertEqual(library['revision'], rev + 1)
-        stale_rev = rev
-        rev = library['revision']
-
-        stale_cam = self.client.put(
-            '/api/profiles/cameraProfiles/custom-bench-cam',
-            json={
-                'revision': stale_rev,
-                'profile': {**custom_cam, 'resolutionX': 640},
-            },
-        )
-        self.assertEqual(stale_cam.status_code, 409)
 
         update_cam = self.client.put(
             '/api/profiles/cameraProfiles/custom-bench-cam',
-            json={
-                'revision': rev,
-                'profile': {**custom_cam, 'name': 'Bench Camera 1000 v2'},
-            },
+            json={'profile': {**custom_cam, 'name': 'Bench Camera 1000 v2'}},
         )
         self.assertEqual(update_cam.status_code, 200)
-        library = update_cam.get_json()
-        self.assertEqual(library['revision'], rev + 1)
-        rev = library['revision']
 
         bad_adapter = self.client.put(
             '/api/profiles/cameraProfiles/invalid-adapter-cam',
-            json={
-                'revision': rev,
-                'profile': {**custom_cam, 'adapter': 'missing-driver'},
-            },
+            json={'profile': {**custom_cam, 'adapter': 'missing-driver'}},
         )
         self.assertEqual(bad_adapter.status_code, 422)
 
@@ -688,17 +608,13 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         }
         create_sync = self.client.put(
             '/api/profiles/profiles/custom-lab-sync',
-            json={'revision': rev, 'profile': custom_sync},
+            json={'profile': custom_sync},
         )
         self.assertEqual(create_sync.status_code, 200)
-        rev = create_sync.get_json()['revision']
 
         bad_sync = self.client.put(
             '/api/profiles/profiles/bad-sync',
-            json={
-                'revision': rev,
-                'profile': {**custom_sync, 'outputChannels': 0},
-            },
+            json={'profile': {**custom_sync, 'outputChannels': 0}},
         )
         self.assertEqual(bad_sync.status_code, 422)
 
@@ -714,25 +630,15 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         }
         create_laser = self.client.put(
             '/api/profiles/laserProfiles/custom-diode-laser',
-            json={'revision': rev, 'profile': custom_laser},
+            json={'profile': custom_laser},
         )
         self.assertEqual(create_laser.status_code, 200)
-        rev = create_laser.get_json()['revision']
 
         bad_laser = self.client.put(
             '/api/profiles/laserProfiles/bad-laser',
-            json={
-                'revision': rev,
-                'profile': {'name': 'Bad', 'kind': 'unsupported'},
-            },
+            json={'profile': {'name': 'Bad', 'kind': 'unsupported'}},
         )
         self.assertEqual(bad_laser.status_code, 422)
-
-        stale_delete = self.client.delete(
-            '/api/profiles/laserProfiles/custom-diode-laser',
-            json={'revision': stale_rev},
-        )
-        self.assertEqual(stale_delete.status_code, 409)
 
         for category, identifier in (
             ('cameraProfiles', 'custom-bench-cam'),
@@ -741,20 +647,18 @@ class TestProfilesAndAdapters(_HttpApiTestCase):
         ):
             deleted = self.client.delete(
                 f'/api/profiles/{category}/{identifier}',
-                json={'revision': rev},
+                json={},
             )
             self.assertEqual(deleted.status_code, 200)
             library = deleted.get_json()
-            self.assertEqual(library['revision'], rev + 1)
             self.assertNotIn(
                 identifier,
                 {row['id'] for row in library[category]},
             )
-            rev = library['revision']
 
         unknown_category = self.client.put(
             '/api/profiles/unknownCategory/item',
-            json={'revision': rev, 'profile': {}},
+            json={'profile': {}},
         )
         self.assertEqual(unknown_category.status_code, 404)
 
@@ -793,8 +697,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         workspace = self.open_sample('jet-experiment')
         project_id = workspace['project']['id']
         camera = workspace['project']['cameras'][0]
-        rev = workspace['project']['revision']
-        profile_rev = workspace['profileRevision']
 
         summary_resp = self.client.get(
             f'/api/projects/{project_id}/capture/summary',
@@ -814,8 +716,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         mono12 = self.client.put(
             f'/api/projects/{project_id}/roi',
             json={
-                'revision': rev,
-                'profileRevision': profile_rev,
                 'roi': {
                     'slot': camera['slot'],
                     'deviceId': camera['deviceId'],
@@ -828,7 +728,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
             },
         )
         self.assertEqual(mono12.status_code, 200)
-        rev = mono12.get_json()['project']['revision']
 
         summary_12 = self.client.get(
             f'/api/projects/{project_id}/capture/summary',
@@ -841,8 +740,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         binned = self.client.put(
             f'/api/projects/{project_id}/roi',
             json={
-                'revision': rev,
-                'profileRevision': profile_rev,
                 'roi': {
                     'slot': camera['slot'],
                     'deviceId': camera['deviceId'],
@@ -855,7 +752,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
             },
         )
         self.assertEqual(binned.status_code, 200)
-        rev = binned.get_json()['project']['revision']
 
         summary_binned = self.client.get(
             f'/api/projects/{project_id}/capture/summary',
@@ -868,8 +764,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         cropped = self.client.put(
             f'/api/projects/{project_id}/roi',
             json={
-                'revision': rev,
-                'profileRevision': profile_rev,
                 'roi': {
                     'slot': camera['slot'],
                     'deviceId': camera['deviceId'],
@@ -899,7 +793,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
     def test_capture_timing_and_idle_apply(self) -> None:
         workspace = self.open_sample('jet-experiment')
         project_id = workspace['project']['id']
-        rev = workspace['project']['revision']
         project_dir = Path(workspace['projectPath'])
 
         timing_resp = self.client.get(
@@ -907,7 +800,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         )
         self.assertEqual(timing_resp.status_code, 200)
         timing = timing_resp.get_json()
-        self.assertEqual(timing['revision'], rev)
         self.assertIn('outputs', timing)
         self.assertIn('functions', timing)
         self.assertIn('clock_params', timing)
@@ -922,19 +814,13 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         for channel in active_channels:
             self.assertTrue(channel['data'])
 
-        stale_apply = self.client.post(
-            f'/api/projects/{project_id}/capture/apply',
-            json={'revision': rev + 99, 'start': 'software'},
-        )
-        self.assertEqual(stale_apply.status_code, 409)
-
         apply_resp = self.client.post(
             f'/api/projects/{project_id}/capture/apply',
-            json={'revision': rev, 'start': 'software'},
+            json={'start': 'software'},
         )
         self.assertEqual(apply_resp.status_code, 200)
         applied = apply_resp.get_json()
-        self.assertEqual(applied['source'], 'simulated')
+        self.assertEqual(applied['source'], 'hardware')
         self.assertTrue(applied['ready'])
         self.assertIsInstance(applied['commands'], list)
         self.assertTrue((project_dir / 'synchronizer-timing.json').is_file())
@@ -942,7 +828,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
     def test_recorded_capture_review_save_and_image_serving(self) -> None:
         workspace = self.open_sample('jet-experiment')
         project_id = workspace['project']['id']
-        rev = workspace['project']['revision']
 
         acquisition = {
             **workspace['project']['acquisition'],
@@ -953,15 +838,14 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         }
         updated = self.client.put(
             f'/api/projects/{project_id}/acquisition',
-            json={'revision': rev, 'acquisition': acquisition},
+            json={'acquisition': acquisition},
         )
         self.assertEqual(updated.status_code, 200)
-        rev = updated.get_json()['project']['revision']
 
         run_id = str(uuid.uuid4())
         start_resp = self.client.post(
             f'/api/projects/{project_id}/capture/{run_id}',
-            json={'revision': rev, 'start': 'software'},
+            json={'start': 'software'},
         )
         self.assertEqual(start_resp.status_code, 201)
         self.assertEqual(start_resp.get_json()['run_id'], run_id)
@@ -979,10 +863,9 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         self.assertEqual(finalized['outcome'], 'success')
         self.assertEqual(finalized['buffered_frames'], 0)
         self.assertEqual(finalized['completed_samples'], 4)
-        self.assertFalse(finalized['cleanup_required'])
         self.assertEqual(finalized['cameras'][0]['saved'], 8)
         self.assertIn('image_folder', finalized)
-        self.assertIn('image', finalized)
+        self.assertNotIn('image', finalized)
 
         run_dir = Path(finalized['output_directory'])
         self.assertRegex(run_dir.name, r'^run_\d{6}_\d{6}(?:_\d+)?$')
@@ -1026,7 +909,7 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
 
         first_row = rows[0]
         first_disk_tiff = run_dir / first_row['path']
-        image_rel = finalized['image']
+        image_rel = f"{image_folder}/{first_row['path']}"
 
         preview_by_path = self.client.get(
             f'/api/projects/{project_id}/file',
@@ -1074,7 +957,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
     def test_stop_during_capture_finalizes_as_operator_abort(self) -> None:
         workspace = self.open_sample('wake-experiment')
         project_id = workspace['project']['id']
-        rev = workspace['project']['revision']
 
         acquisition = {
             **workspace['project']['acquisition'],
@@ -1086,15 +968,14 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         }
         updated = self.client.put(
             f'/api/projects/{project_id}/acquisition',
-            json={'revision': rev, 'acquisition': acquisition},
+            json={'acquisition': acquisition},
         )
         self.assertEqual(updated.status_code, 200)
-        rev = updated.get_json()['project']['revision']
 
         run_id = str(uuid.uuid4())
         started = self.client.post(
             f'/api/projects/{project_id}/capture/{run_id}',
-            json={'revision': rev, 'start': 'software'},
+            json={'start': 'software'},
         )
         self.assertEqual(started.status_code, 201)
 
@@ -1117,7 +998,6 @@ class TestAcquisitionLifecycle(_HttpApiTestCase):
         self.assertEqual(finalized['outcome'], 'abort')
         self.assertEqual(finalized['abort_source'], 'operator')
         self.assertTrue(finalized['stop_requested'])
-        self.assertFalse(finalized['cleanup_required'])
         self.assertEqual(finalized['buffered_frames'], 0)
 
 
@@ -1149,7 +1029,7 @@ class TestCalibrationLifecycle(_HttpApiTestCase):
 
         session = opened.get_json()
         self.assertEqual(session['state'], 'idle')
-        self.assertEqual(session['source'], 'Fixture cameras')
+        self.assertEqual(session['source'], 'Test cameras')
         self.assertTrue(session['canAcquire'])
         self.assertTrue(session['supportsTrigger'])
         self.assertEqual(session['groups'], [])

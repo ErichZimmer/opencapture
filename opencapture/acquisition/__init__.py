@@ -3,8 +3,8 @@
 Acquisition
 ===========
 
-Finite PIV camera acquisition controller, device session protocols, and
-hardware or simulated capture device backends.
+Finite PIV camera acquisition controller, device session interfaces, and
+hardware capture device backends.
 
 Package Exports
 ===============
@@ -14,10 +14,11 @@ lifecycles, and run snapshots
 CameraCounts - Immutable per-camera expected, received, saved, and fault
 counts
 
-CameraStream - Protocol owning one camera's frames from arm through close
+CameraStream - Abstract base class owning one camera's frames from arm through
+close
 
-CaptureDevices - Protocol for synchronizer and camera stream session
-ownership
+CaptureDevices - Abstract base class for synchronizer and camera stream
+session ownership
 
 Frame - Immutable captured frame array and optional sample/role metadata
 
@@ -32,12 +33,15 @@ and ``CaptureDevices``
 
 hardware - ``HardwareDevices`` physical synchronizer and camera session
 owner
-
-simulated - ``SimulatedDevices`` deterministic simulated device session
-owner
 """
 
 from ..adapters.camera import CameraStream, Frame, StreamEvent
+from .controller import (
+    AcquisitionController,
+    CameraCounts,
+    CaptureDevices,
+    RunSnapshot,
+)
 
 
 __all__ = [
@@ -49,14 +53,3 @@ __all__ = [
     'RunSnapshot',
     'StreamEvent',
 ]
-
-
-def __getattr__(name: str):
-    # Experiment planning imports acquisition.camera before the dataset
-    # writer can import the experiment's path helpers.
-    if name not in __all__:
-        raise AttributeError(name)
-
-    from . import controller
-
-    return getattr(controller, name)

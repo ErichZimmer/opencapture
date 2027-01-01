@@ -2,15 +2,23 @@ import math
 from dataclasses import dataclass
 from fractions import Fraction
 
-from ..adapters.opensync import pulse_buffer
+from ..adapters.opensync import format_us, pulse_buffer
 from ..validation import ProjectError
 
 
 __all__ = [
+    'CLOCK_DIVIDER',
     'FiniteWaveform',
     'finite_waveform',
     'synchronizer_config',
 ]
+
+CLOCK_DIVIDER = 1
+
+
+def _ceil_ns(microseconds):
+    rounded = round(math.ceil(microseconds * 1000) / 1000, 3)
+    return int(rounded) if rounded.is_integer() else rounded
 
 
 def _exact_number(value):
@@ -172,7 +180,7 @@ def finite_waveform(plan: dict) -> FiniteWaveform:
 def _check_opensync_camera_period(channel, edges, period_s):
     # Match :PULS0:PER in pulse_settings. Each buffer duration is
     # rounded separately, including delays before and between pulses.
-    period_us = Fraction(f'{period_s * 1_000_000:.12g}')
+    period_us = Fraction(format_us(period_s * 1_000_000).removesuffix('US'))
     durations = pulse_buffer(channel, edges).split(',')[1::2]
     total_us = sum(Fraction(token.removesuffix('US')) for token in durations)
 
@@ -223,7 +231,10 @@ def _hardware_minimum_period_us(plan):
             rates.append(laser_rate)
 
     if rates:
-        minimum = max(minimum, math.ceil(1_000_000 / min(rates)))
+        minimum = max(
+            minimum,
+            _ceil_ns(Fraction(1_000_000) / _exact_number(min(rates))),
+        )
 
     return minimum
 
@@ -237,9 +248,12 @@ def _resolve_sample_period_us(plan, waveform):
         period_us = 1_000_000 / frequency
         if not math.isfinite(period_us):
             raise ProjectError('The sample period is too long to program.')
+        period_us = round(period_us, 3)
+        if period_us.is_integer():
+            period_us = int(period_us)
     else:
         period_us = max(
-            math.ceil(waveform.end_us + 1),
+            _ceil_ns(waveform.end_us + 1),
             _hardware_minimum_period_us(plan),
         )
 
@@ -255,6 +269,13 @@ def _resolve_sample_period_us(plan, waveform):
         raise ProjectError('The waveform must fit in the sample period.')
 
     return period_us
+
+
+def _first_enabled(values):
+    for value in values:
+        if value != 'disabled':
+            return value
+    return None
 
 
 def synchronizer_config(plan: dict) -> tuple[dict, dict]:
@@ -278,8 +299,8 @@ def synchronizer_config(plan: dict) -> tuple[dict, dict]:
     warm_up = capture['warm_up_triggers'] or 0
     samples = capture['samples'] or 0
     skips = capture['trigger_skips'] or 0
-    trigger = next((v for v in sync['trigger'] if v != 'disabled'), None)
-    gate = next((v for v in sync['gate'] if v != 'disabled'), None)
+    trigger = _first_enabled(sync['trigger'])
+    gate = _first_enabled(sync['gate'])
 
     functions = sync['outputs']
     overrides = sync.get('gated', [None] * len(functions))
@@ -293,7 +314,7 @@ def synchronizer_config(plan: dict) -> tuple[dict, dict]:
 
     clock = {
         'state': False,
-        'divider': max(1, math.ceil(period_us / 10_000_000)),
+        'divider': CLOCK_DIVIDER,
         'period': period_s,
         'bcounter': (samples + warm_up) * (1 + skips),
         'pcounter': 1,
@@ -313,7 +334,7 @@ def synchronizer_config(plan: dict) -> tuple[dict, dict]:
         edges = waveform.edges.get(channel, [])
         pulse = {
             'state': bool(edges),
-            'divider': 1,
+            'divider': CLOCK_DIVIDER,
             'data': edges,
             'wcounter': warm_up * (1 + skips) + skips,
             'bcounter': samples,

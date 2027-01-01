@@ -40,6 +40,7 @@ class BaslerAdapter(GenICamAdapter):
 
         self.nodes.SequencerPathSelector.value = 0
         source = self.nodes.SequencerTriggerSource
+
         if self._enum_available(source, 'SoftwareSignal1'):
             source.value = 'SoftwareSignal1'
         elif self._enum_available(source, 'Off'):
@@ -78,9 +79,11 @@ class BaslerAdapter(GenICamAdapter):
 
             self._setup_sequencer_exposure_1(exp1_us)
             self._setup_sequencer_exposure_2(exp2_us)
+
             start_set = self.optional('SequencerSetStart')
             if start_set is not None:
                 start_set.value = 0
+
         except Exception:
             self._disable_sequencer()
             raise
@@ -92,8 +95,10 @@ class BaslerAdapter(GenICamAdapter):
         try:
             self.nodes.SequencerSetSelector.value = 0
             loader = self.optional('SequencerSetLoad')
+            
             if loader is not None:
                 loader.execute()
+
             self._write_sequencer_exposure(exposure_us)
             self.nodes.SequencerSetSave.execute()
         except Exception:

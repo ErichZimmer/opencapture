@@ -22,7 +22,7 @@
     "opensync": "adapters/opensync.py"
   },
   "files": {
-    "adapters/basler.py": "1a954e7b8ea72b6f3da5f6c2a6e12392185961f19e756782d7476e58a93c5730",
+    "adapters/basler.py": "84de91aa8e6fb98666dd5c0f2ee98343e2b982cd02b7c133c32999a247f193e9",
     "adapters/generic_genicam.py": "c3f6f925e2456d241b4569b0922ddfde851c7715a6271252f59d2e570ee9b2b2",
     "adapters/opensync.py": "c85104e290855290f92044cc70268e5cc2be143c0bac60143c5530103b7758c0",
     "profiles/camera-a2a1920-160umbas.json": "08515dfad621fc578d2eca100e0d30b99ebdb2897cf33efe34cf89700fa82bda",

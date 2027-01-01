@@ -1,16 +1,15 @@
 Quick start
 ============
 
-This walkthrough takes you through a complete simulated double-exposure PIV
-capture using the bundled ``jet-experiment`` project. No physical camera or
-laser is required.
+This walkthrough introduces the workspace, timing visualizer, and Experiment
+YAML validation using the bundled ``jet-experiment`` sample project. No
+physical camera or laser is required for offline inspection and validation.
 
 Prerequisites
 -------------
 
 * OpenCapture installed (see :doc:`installation`).
-* A writable folder outside ``~/.opencapture/`` for project copies and
-  simulated output.
+* A writable folder outside ``~/.opencapture/`` for project copies.
 
 Locate the bundled sample projects
 ----------------------------------
@@ -25,14 +24,14 @@ Copy ``jet-experiment`` into a writable directory such as
 ``~/PIV Experiments/jet-demo``. Do not edit the copy inside your Python
 environment.
 
-Option A: run from the browser workspace
-----------------------------------------
+Option A: inspect in the browser workspace
+------------------------------------------
 
-1. Start OpenCapture in simulated mode:
+1. Start OpenCapture:
 
    .. code-block:: console
 
-      opencapture serve --demo --port 5107
+      opencapture serve --port 5107
 
    Open ``http://127.0.0.1:5107`` in a browser.
 
@@ -40,8 +39,8 @@ Option A: run from the browser workspace
    ``jet-demo`` folder, and open it.
 
    **Verify:** ``jet-demo`` appears in the project tree, and **Assigned
-   Devices** lists ``cam0`` (``a2A1920-160umBAS``) and the simulated
-   ``OpenSync`` unit.
+   Devices** lists ``cam0`` (``a2A1920-160umBAS``) and the saved ``OpenSync``
+   assignment.
 
 3. Select **Utilities → Visualize Timing**.
 
@@ -49,30 +48,16 @@ Option A: run from the browser workspace
    ``Flashlamp 2``, ``Q-switch 2``, and ``cam0 trigger`` with a 500 µs pulse
    separation. Close the dialog.
 
-4. Select **Acquisition → PIV Images**.
+4. Expand ``images/`` in the project tree and click one of the bundled sample
+   TIFF files.
 
-5. Change **Pair count** from ``100`` to ``5`` for a fast test run. Keep
-   **Acquisition Mode** set to ``Double Exposure``, **Free Run** at ``1`` Hz,
-   **Start** set to ``Software``, and **Save TIFFs** checked.
+   **Verify:** The sample jet particle image loads in the Image Viewer.
 
-6. Click **Send** to validate the timing plan against the simulated devices.
+Option B: validate from the CLI
+-------------------------------
 
-   **Verify:** The status panel displays the generated SCPI command transcript
-   without errors.
-
-7. Click **Start Capture**, review the pre-capture summary, and confirm.
-
-   **Verify:** Progress advances to ``5/5`` samples and the run finalizes.
-
-8. Expand ``images/`` in the project tree, open the newest
-   ``run_yymmdd_hhmmss/`` folder, and click ``cam0_img_000001_a.tif``.
-
-   **Verify:** The synthetic jet particle image loads in the Image Viewer.
-
-Option B: run from the CLI
---------------------------
-
-1. Validate ``experiment.yaml`` without creating any output files:
+1. Validate ``experiment.yaml`` without creating any output files or contacting
+   hardware:
 
    .. code-block:: console
 
@@ -81,15 +66,12 @@ Option B: run from the CLI
    **Verify:** The command prints the resolved acquisition plan as JSON and
    exits with status ``0``.
 
-2. Execute the plan against simulated devices:
+2. When connected to physical hardware configured in your own
+   ``experiment.yaml``, run a capture directly with:
 
    .. code-block:: console
 
-      opencapture run path/to/jet-demo/experiment.yaml --simulate --projects path/to/output
-
-   **Verify:** The terminal prints state transitions through
-   ``Finalized success 100/100`` and reports the created
-   ``run_yymmdd_hhmmss/`` directory.
+      opencapture run path/to/experiment.yaml --projects path/to/output
 
 Inspect the output dataset
 --------------------------

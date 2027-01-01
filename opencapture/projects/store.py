@@ -4,9 +4,10 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..validation import (
@@ -32,7 +33,6 @@ from ._records import (
     camera_files,
     check_project_manifest,
     contained_path,
-    decode_record,
     new_camera_file,
     read_record,
     valid_folder_id,
@@ -55,9 +55,7 @@ from .assignments import (
 from .folders import (
     host_directory,
     outside_state,
-    project_capture_lock,
     project_parent,
-    reserve_capture_project,
     safe_child,
 )
 
@@ -196,16 +194,15 @@ class ProjectStore:
         inventory=None,
         *,
         user_state,
-        demo: bool = False,
     ) -> None:
         self.state = user_state
         self.state_root = self.state.root
         self.library = library
         self.inventory = inventory
-        self.demo = demo
 
         self.root = outside_state(root, self.state_root)
-        self.lock = self.state.project_registry_lock()
+        self.state.ensure_project_locations()
+        self.lock = threading.RLock()
 
     def _registered_folder(self, identifier, entry):
         folder = outside_state(entry['path'], self.state_root)
@@ -289,30 +286,17 @@ class ProjectStore:
             raise ProjectError(msg)
 
         manifest = contained_path(folder, 'project.json')
-        with manifest.open('rb') as source:
-            original = source.read(MAX_RECORD_BYTES + 1)
-        project = decode_record(original, manifest.name)
+        project = read_record(manifest)
         check_project_manifest(project, identifier)
 
-        # Keep the identity record available for a retry after a locked file.
-        for child in folder.iterdir():
-            if child == manifest:
-                continue
-            if child.is_symlink() or not child.is_dir():
-                child.unlink()
-            elif child.resolve() != child:
-                # Remove a Windows junction without entering its target.
-                child.rmdir()
-            else:
-                shutil.rmtree(child)
-
-        manifest.unlink()
         try:
-            folder.rmdir()
-        except OSError:
-            with manifest.open('xb') as target:
-                target.write(original)
-            raise
+            shutil.rmtree(folder)
+        except OSError as error:
+            msg = (
+                f'Could not delete {folder}: {error}. '
+                'Close any open files or folders inside it and try again.'
+            )
+            raise ProjectError(msg) from error
 
     def remove(self, body: dict, busy_projects) -> dict:
         ids, remove_data, paths = _validate_remove_request(body)
@@ -346,19 +330,17 @@ class ProjectStore:
                         )
                         raise ProjectError(msg)
 
-                    capture_lock = project_capture_lock(entry['path'])
-                    with reserve_capture_project(capture_lock):
-                        if remove_data:
-                            self._delete_directory(
-                                identifier,
-                                entry,
-                                locations,
-                            )
-                            folder_deleted = True
+                    if remove_data:
+                        self._delete_directory(
+                            identifier,
+                            entry,
+                            locations,
+                        )
+                        folder_deleted = True
 
-                        remaining = locations.copy()
-                        del remaining[identifier]
-                        self.state.save_project_locations(remaining)
+                    remaining = locations.copy()
+                    del remaining[identifier]
+                    self.state.save_project_locations(remaining)
                 except (OSError, ProjectError) as error:
                     message = str(error)
                     if folder_deleted:
@@ -399,7 +381,6 @@ class ProjectStore:
             'projects': projects,
             'defaultId': initial,
             'root': {**ROOT, 'path': str(self.root)},
-            'demo': self.demo,
         }
 
     def _project_data(self, identifier, folder):
@@ -466,10 +447,11 @@ class ProjectStore:
             inventory,
         )
         laser_id = project['synchronizer'].laser_profile_id
-        assigned_laser = next(
-            (row for row in catalog['laserProfiles'] if row['id'] == laser_id),
-            None,
-        )
+        assigned_laser = None
+        for row in catalog['laserProfiles']:
+            if row['id'] == laser_id:
+                assigned_laser = row
+                break
         workspace = {
             'project': project,
             'assignedLaser': assigned_laser,
@@ -477,7 +459,6 @@ class ProjectStore:
             'opensync': catalog,
             'profileRevision': library['revision'],
             'projectPath': str(folder),
-            'demo': self.demo,
             'inventoryIssues': issues,
         }
 
@@ -593,14 +574,10 @@ class ProjectStore:
         )
 
     @contextmanager
-    def capture_project(self, identifier: str, revision: int):
+    def capture_project(self, identifier: str):
         with self.lock:
             folder = self._folder(identifier)
-            project, _ = self._project_data(identifier, folder)
-
-            if type(revision) is not int or revision != project['revision']:
-                msg = 'Project changed. Reload before starting capture.'
-                raise ProjectError(msg, 409)
+            self._project_data(identifier, folder)
 
             safe_child(folder, 'images').mkdir(exist_ok=True)
             yield folder
@@ -756,18 +733,11 @@ class ProjectStore:
         if section not in _UPDATE_SECTIONS:
             raise ProjectError('Unknown project operation.', 404)
 
-        fields = ('revision', section, 'profileRevision')
+        fields = (section,)
         if section in ('cameras', 'synchronizer'):
             fields += ('selectedIdentities',)
 
-        required = (
-            ('revision', section, 'profileRevision')
-            if section in _PROFILE_SECTIONS
-            else ('revision', section)
-        )
-        object_fields(body, fields, required)
-        if type(body['revision']) is not int or body['revision'] < 1:
-            raise ProjectError('A valid project revision is required.')
+        object_fields(body, fields, (section,))
 
         # The selected directory can also be opened by an instance with a
         # different capture root.
@@ -785,22 +755,6 @@ class ProjectStore:
                 inventory=inventory,
             )
             project = workspace['project']
-            if body['revision'] != project['revision']:
-                msg = (
-                    'Another save changed this project. '
-                    'Reopen it to load the latest revision.'
-                )
-                raise ProjectError(msg, 409)
-
-            if section in _PROFILE_SECTIONS:
-                current = workspace['profileRevision']
-                revision = body['profileRevision']
-                if type(revision) is not int or revision != current:
-                    msg = (
-                        'The profile library changed. '
-                        'Reopen the window to load the latest profiles.'
-                    )
-                    raise ProjectError(msg, 409)
 
             before = workspace['cameraFiles']
             after = before.copy()
@@ -855,23 +809,17 @@ class ProjectStore:
 
             project['revision'] += 1
             path = contained_path(folder, 'project.json')
-            with ExitStack() as rollback:
-                if after != before:
-                    write_camera_files(folder, before, after, rollback)
+            if after != before:
+                write_camera_files(folder, before, after)
 
-                if rename is not None:
-                    locations, new_name = rename
-                    entry = {'name': new_name, 'path': str(folder)}
-                    if locations[identifier] != entry:
-                        updated = {**locations, identifier: entry}
-                        self.state.save_project_locations(updated)
-                        rollback.callback(
-                            self.state.save_project_locations,
-                            locations,
-                        )
+            if rename is not None:
+                locations, new_name = rename
+                entry = {'name': new_name, 'path': str(folder)}
+                if locations[identifier] != entry:
+                    updated = {**locations, identifier: entry}
+                    self.state.save_project_locations(updated)
 
-                write_record(path, project_record(project))
-                rollback.pop_all()
+            write_record(path, project_record(project))
 
             saved, _ = self._records(identifier, folder, inventory=inventory)
 
@@ -888,18 +836,11 @@ class ProjectStore:
         new_selections,
     ):
         inventory = self._discover_inventory(refresh=True)
-        fresh, fresh_ids = self._records(
+        _, fresh_ids = self._records(
             identifier,
             folder,
             inventory=inventory,
         )
-
-        if fresh['profileRevision'] != workspace['profileRevision']:
-            msg = (
-                'The profile library changed during discovery. '
-                'Reopen the assignment.'
-            )
-            raise ProjectError(msg, 409)
 
         ids[category] = fresh_ids[category]
         for key in new_selections:
@@ -977,11 +918,7 @@ class ProjectStore:
                 msg = 'Choose a current shared profile for a new assignment.'
                 raise ProjectError(msg)
 
-        if (
-            section == 'cameras'
-            and not self.demo
-            and self.inventory is not None
-        ):
+        if section == 'cameras' and self.inventory is not None:
             for row in assigned:
                 if (row.device_id, row.profile_id) in retained:
                     continue

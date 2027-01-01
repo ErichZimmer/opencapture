@@ -1,9 +1,8 @@
 Projects and workspace
 ======================
 
-Start the workspace with ``opencapture`` (or ``opencapture serve --demo`` for
-simulated hardware) and open ``http://127.0.0.1:5000`` in a browser. All
-processing and hardware control run locally on the capture host; the browser
+Start the workspace with ``opencapture`` and open ``http://127.0.0.1:5000`` in
+a browser. All processing and hardware control run locally on the capture host; the browser
 displays state and sends operator actions.
 
 Workspace layout

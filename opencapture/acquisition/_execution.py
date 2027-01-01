@@ -1,23 +1,30 @@
 import time
-from concurrent.futures import Future, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
 
-from ..adapters.camera import CameraAdapter, CameraStream, Frame, StreamEvent
-from ..adapters.synchronizer import SynchronizerOpenError
+from ..adapters.camera import (
+    CameraAdapter,
+    CameraStream,
+    Frame,
+    StreamEvent,
+    sensor_requested,
+)
 from ..host import start_device_operation
-from ..validation import ProjectError
+from ._storage import check_buffer_capacity, stage_frame
 from ._waveform import finite_waveform
 from .camera import ResolvedCamera
 
 
 __all__ = [
-    'QUIESCENT',
     '_Camera',
-    '_RunExecution',
+    'close_capture_devices',
+    'drain_streams',
+    'execute_capture',
+    'monitor_capture',
+    'open_devices',
+    'prepare_devices',
 ]
-
-QUIESCENT = ('IDLE', 'ABORTED')
 
 
 @dataclass
@@ -25,7 +32,6 @@ class _Camera:
     assignment: ResolvedCamera
     stream: CameraStream | None = None
     adapter: CameraAdapter | None = None
-    session: object = None
     received: int = 0
     saved: int = 0
     saved_through: int = 0
@@ -35,6 +41,7 @@ class _Camera:
     frames_ended: bool = False
     arming: Future | None = None
     cutoff: Future | None = None
+    reader: ThreadPoolExecutor | None = None
     reading: Future | None = None
     read_deadline: float | None = None
     finish_requested: bool = False
@@ -56,9 +63,8 @@ class _Camera:
 
         try:
             if self.adapter is not None:
-                session = self.adapter.open(record)
-                session.__enter__()
-                self.session = session
+                sensor_requested(record)
+                self.adapter.connect(record)
                 self.adapter.configure_output(record)
 
             if cancelled.is_set():
@@ -67,6 +73,7 @@ class _Camera:
             stream = devices.open_camera(record)
             self.stream = stream
             identity = (self.slot, self.assignment.serial)
+
             if (stream.slot, stream.serial) != identity:
                 msg = f'Camera identity does not match {identity}.'
                 raise RuntimeError(msg)
@@ -79,908 +86,745 @@ class _Camera:
                 self.drained = True
 
     def close(self):
+        if self.reader is not None:
+            self.reader.shutdown()
+            self.reader = None
+
         if self.stream is not None:
             self.stream.close()
             self.stream = None
 
         if self.adapter is not None:
-            session, self.session = self.session, None
-            if session is None:
-                self.adapter.close()
-            else:
-                session.__exit__(None, None, None)
+            self.adapter.close()
             self.adapter = None
 
     def poll_frame(self, timeout):
-        begin = getattr(self.stream, 'begin_read', None)
-        if begin is None:
-            return self.stream.read()
-
         if self.reading is None:
-            self.reading = begin()
+            if self.reader is None:
+                self.reader = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix=self.slot,
+                )
+            self.reading = self.reader.submit(self.stream.read)
             self.read_deadline = time.monotonic() + timeout
 
         done, _ = wait([self.reading], timeout=0.001)
         if not done:
             if time.monotonic() >= self.read_deadline:
                 raise TimeoutError('Camera frame read is still pending.')
+
             return None
 
-        result, self.reading = self.reading, None
+        result = self.reading
+        self.reading = None
+
         return result.result()
 
 
-class _RunExecution:
-    def __init__(self, run):
-        self.run = run
-        self.stop_on_frame_fault = run.capture['on_overtrigger'] == 'stop'
+def _observe_status(run) -> str:
+    status = run.devices.status()
+    if not isinstance(status, str) or not status:
+        raise ValueError('Missing synchronizer status.')
 
-        self.devices = None
-        self.opening = None
-        self.unclosed_devices = []
-        self.close_futures = {}
-        self.drain_deferred = False
-        self.source_quiet = False
+    run.device_status = status
+    if run.first_status is None:
+        run.first_status = status
 
-        self.apply_log = []
-        self.diagnostics = {}
-        self.first_status = None
-        self.status = None
-        self.start_ready = False
-        self.started = False
-        self.stop_sent = False
-        self.terminal = False
+    return status
 
-        self.requires_complete_sequence = False
-        self.software_start_sent = False
-        self.terminal_drain_deadline = None
 
-    @property
-    def devices_closed(self):
-        return not (
-            self.opening or self.unclosed_devices or self.drain_deferred
-        )
+def _check_start_status(run) -> bool:
+    status = _observe_status(run)
+    if status != 'IDLE':
+        raise RuntimeError(f'Unexpected status before start: {status}')
 
-    def has_pending_camera_ops(self):
-        return any(
-            camera.arming or camera.cutoff or camera.reading
-            for camera in self.run.cameras
-        )
+    return True
 
-    def open_devices(self):
-        run = self.run
-        controller = run.controller
-        selector = run.document['synchronizer']['device']
-        connect = partial(
-            controller.device_factory,
-            selector,
-            transcript=self.apply_log,
-        )
-        self.opening = start_device_operation(
-            connect,
-            'capture-open-synchronizer',
-        )
-        deadline = time.monotonic() + controller.start_timeout
 
-        while not self.opening.done():
-            if run.stop_requested.is_set():
-                return
+def _pending_exposure_seconds(run) -> float:
+    pending = (
+        camera.assignment.exposure_us
+        for camera in run.cameras
+        if camera.received < camera.expected
+    )
+    return max(pending, default=0) / 1_000_000
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                msg = 'Synchronizer discovery or connection timed out.'
-                raise RuntimeError(msg)
-            wait([self.opening], timeout=min(remaining, 0.05))
 
-        opening, self.opening = self.opening, None
-        self.devices = opening.result()
-        self.apply_log = self.devices.transcript
-        self.diagnostics = self.devices.diagnostics
+def _remaining_illumination_seconds(run) -> float:
+    waveform = finite_waveform(run.document)
+    events = run.document['sequence']['events_per_sample']
+    camera_offsets = [
+        event['offset_us']
+        for event in events
+        if event['camera_outputs']
+    ]
+    last_camera_us = waveform.event_shift_us + max(
+        camera_offsets,
+        default=0,
+    )
+    remaining_us = float(waveform.end_us) - last_camera_us
+    return max(0.0, remaining_us / 1_000_000)
 
-    def prepare_camera(self, camera, operation, stage):
-        run = self.run
-        camera.arming = start_device_operation(
-            operation,
-            f'capture-prepare-{camera.slot}',
-        )
 
-        done, _ = wait([camera.arming], timeout=run.controller.start_timeout)
-        if not done:
-            run.cancel_preparation.set()
-            msg = f'Camera {stage} deadline expired for {camera.slot}.'
-            raise RuntimeError(msg)
+def _prepare_camera(run, camera, operation, stage, start_timeout) -> None:
+    camera.arming = start_device_operation(
+        operation,
+        f'capture-prepare-{camera.slot}',
+    )
 
-        prepared, camera.arming = camera.arming, None
-        prepared.result()
+    done, _ = wait([camera.arming], timeout=start_timeout)
+    if not done:
+        run.cancel_preparation.set()
+        msg = f'Camera {stage} deadline expired for {camera.slot}.'
+        raise RuntimeError(msg)
 
-    def verify_cameras(self):
-        run = self.run
-        for camera in run.cameras:
-            if run.stop_requested.is_set():
-                return False
+    prepared = camera.arming
+    camera.arming = None
+    prepared.result()
 
-            verify = getattr(camera.stream, 'verify_ready', None)
-            if verify is not None:
-                self.prepare_camera(camera, verify, 'readiness check')
 
-        return not run.stop_requested.is_set()
-
-    def check_start_status(self):
-        run = self.run
-        controller = run.controller
-        previous = self.status
-        status = self.observe()
-        aborting = status in ('ABORT_REQUESTED', 'ABORTING')
-        new_abort = status == 'ABORTED' and previous != 'ABORTED'
-
-        if aborting or new_abort:
-            run.abort_source = 'synchronizer'
-            self.terminal = new_abort
-            if new_abort:
-                self.terminal_drain_deadline = (
-                    time.monotonic() + controller.drain_timeout
-                )
+def _verify_cameras(run, start_timeout) -> bool:
+    for camera in run.cameras:
+        if run.stop_requested.is_set():
             return False
 
-        if status not in QUIESCENT:
-            raise RuntimeError(f'Unexpected status before start: {status}')
-
-        return True
-
-    def prepare_devices(self):
-        run = self.run
-        if run.stop_requested.is_set():
-            return
-
-        self.devices.program_until_stopped(
-            run.plan.as_dict(),
-            run.cancel_preparation,
+        _prepare_camera(
+            run,
+            camera,
+            camera.stream.verify_ready,
+            'readiness check',
+            start_timeout,
         )
+
+    return not run.stop_requested.is_set()
+
+
+def open_devices(run, device_factory, start_timeout) -> None:
+    selector = run.document['synchronizer']['device']
+    connect = partial(
+        device_factory,
+        selector,
+        transcript=run.apply_log,
+    )
+    run.opening = start_device_operation(
+        connect,
+        'capture-open-synchronizer',
+    )
+    deadline = time.monotonic() + start_timeout
+
+    while not run.opening.done():
         if run.stop_requested.is_set():
             return
 
-        if not self.check_start_status():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            msg = 'Synchronizer discovery or connection timed out.'
+            raise RuntimeError(msg)
+
+        wait([run.opening], timeout=min(remaining, 0.05))
+
+    opening = run.opening
+    run.opening = None
+    run.devices = opening.result()
+    run.apply_log = run.devices.transcript
+    run.diagnostics = run.devices.diagnostics
+
+
+def prepare_devices(run, start_timeout, condition) -> None:
+    if run.stop_requested.is_set():
+        return
+
+    run.devices.program_until_stopped(
+        run.plan.as_dict(),
+        run.cancel_preparation,
+    )
+    if run.stop_requested.is_set():
+        return
+
+    if not _check_start_status(run):
+        return
+
+    for camera in run.cameras:
+        if run.stop_requested.is_set():
             return
 
-        for camera in run.cameras:
-            if run.stop_requested.is_set():
-                return
+        camera.adapter = run.devices.camera_adapters.get(camera.slot)
 
-            camera.adapter = self.devices.camera_adapters.get(camera.slot)
+        # A lost arm acknowledgement can leave an active camera.
+        camera.drained = False
+        arm = partial(camera.arm, run.devices, run.cancel_preparation)
+        _prepare_camera(run, camera, arm, 'arming', start_timeout)
 
-            # A lost arm acknowledgement can leave an active camera.
-            camera.drained = False
-            arm = partial(camera.arm, self.devices, run.cancel_preparation)
-            self.prepare_camera(camera, arm, 'arming')
-            if run.stop_requested.is_set():
-                return
-            if getattr(camera.stream, 'requires_complete_sequence', False):
-                self.requires_complete_sequence = True
-
-        run.storage.check_buffer_capacity(run.cameras)
-
-        if not self.verify_cameras():
+        if run.stop_requested.is_set():
             return
 
-        self.devices.arm_sequence()
+        if camera.stream.requires_complete_sequence:
+            run.requires_complete_sequence = True
 
-        software = run.capture['start'] == 'software'
-        with run.controller.condition:
+    check_buffer_capacity(run)
+
+    if not _verify_cameras(run, start_timeout):
+        return
+
+    run.devices.arm_sequence()
+
+    software = run.capture['start'] == 'software'
+    with condition:
+        if run.stop_requested.is_set():
+            return
+
+        run.start_ready = not software
+        run.transition('Armed')
+
+    if software and _check_start_status(run):
+        if not _verify_cameras(run, start_timeout):
+            return
+
+        # Order start against stop while letting a later stop intent
+        # remain observable throughout the adapter's acknowledgement.
+        with condition:
             if run.stop_requested.is_set():
                 return
-            self.start_ready = not software
-            run.transition('Armed')
 
-        if software and self.check_start_status():
-            if not self.verify_cameras():
-                return
+            run.start_ready = True
 
-            # Order start against stop while letting a later stop intent
-            # remain observable throughout the adapter's acknowledgement.
-            with run.controller.condition:
-                if run.stop_requested.is_set():
-                    return
-                self.start_ready = True
+        run.devices.start()
+        run.software_start_sent = True
 
-            self.devices.start()
-            self.software_start_sent = True
 
-    def close_devices(self, devices):
-        owned = [device for device in devices if device is not None]
-        self.unclosed_devices = []
-        if not owned:
-            return []
+def close_capture_devices(run, drain_timeout) -> None:
+    if run.opening is not None:
+        done, _ = wait([run.opening], timeout=drain_timeout)
+        if done:
+            opening = run.opening
+            run.opening = None
+            try:
+                run.devices = opening.result()
+            except Exception as error:
+                run.fault(f'Synchronizer connection failed: {error}')
 
-        # Keep each in-flight close across retries. A stalled settings
-        # restore must not prevent the synchronizer or other cameras closing.
-        for device in owned:
-            if id(device) in self.close_futures:
-                continue
-            self.close_futures[id(device)] = start_device_operation(
-                device.close,
+    futures = []
+    for camera in run.cameras:
+        if camera.stream is not None or camera.adapter is not None:
+            future = start_device_operation(
+                camera.close,
                 'capture-device-cleanup',
             )
+            futures.append((camera.slot, False, future))
 
-        wait(
-            self.close_futures.values(),
-            timeout=self.run.controller.drain_timeout,
+    if run.devices is not None:
+        future = start_device_operation(
+            run.devices.close,
+            'capture-device-cleanup',
         )
-        errors = []
+        futures.append(('synchronizer', True, future))
 
-        for device in owned:
-            future = self.close_futures[id(device)]
-            if not future.done():
-                self.unclosed_devices.append(device)
-                name = getattr(device, 'slot', 'synchronizer')
-                errors.append(f'Device cleanup still pending for {name}.')
+    if not futures:
+        return
+
+    wait([future for _, _, future in futures], timeout=drain_timeout)
+
+    for name, is_sync, future in futures:
+        if not future.done():
+            run.fault(f'Device cleanup timed out for {name}.')
+            continue
+
+        try:
+            status = future.result()
+            if is_sync and status == 'IDLE':
+                run.device_status = status
+                run.terminal = True
+        except Exception as error:
+            run.fault(f'Device cleanup failed: {error}')
+
+
+def _observe_execution(run, drain_timeout, frames_received=False) -> None:
+    try:
+        status = _observe_status(run)
+    except Exception as error:
+        run.fault(f'Cannot confirm synchronizer status: {error}')
+        status = None
+
+    start_requested = (
+        run.software_start_sent or run.capture['start'] == 'physical'
+    )
+    short_run = run.start_ready and start_requested and frames_received
+
+    if not run.started and (status == 'RUNNING' or short_run):
+        run.started = True
+        if run.state == 'Armed':
+            run.transition('Acquiring')
+
+    execution_ended = run.started or run.stop_sent
+    if status == 'IDLE' and execution_ended:
+        if run.terminal_drain_deadline is None:
+            grace = drain_timeout
+            if not run.stop_sent:
+                # Synchronizer can finish while the last shutter is open.
+                grace += _pending_exposure_seconds(run)
+            run.terminal_drain_deadline = time.monotonic() + grace
+        run.terminal = True
+    elif status not in (None, 'IDLE', 'RUNNING'):
+        run.fault(f'Unexpected synchronizer status: {status}')
+
+
+def _request_stop(run, drain_timeout) -> float:
+    deadline = time.monotonic() + drain_timeout
+    run.stop_sent = True
+    try:
+        run.devices.stop()
+    except Exception as error:
+        run.fault(f'Cannot confirm stop command: {error}')
+
+    return deadline
+
+
+def _receive_frame(run, camera, frame) -> None:
+    camera.received += 1
+    try:
+        stage_frame(run, camera, frame)
+    except ValueError as error:
+        msg = f'{camera.slot} invalid frame {camera.received}: {error}'
+        run.fault(msg)
+        prefix = (camera.received - 1) // len(run.roles)
+        run.match_through = min(run.match_through, prefix)
+
+    provisional = camera.stream.requires_complete_sequence
+    if camera.received > camera.expected:
+        run.fault(
+            f'{camera.slot} supplied extra frames.',
+            stop=run.stop_on_frame_fault,
+        )
+        return
+
+    if provisional and frame.sample is None and frame.role is None:
+        offset = (camera.received - 1) // len(run.roles)
+        run.match_through = min(run.match_through, offset)
+        return
+
+    offset, role_index = divmod(camera.received - 1, len(run.roles))
+    sample = offset + 1
+    role = run.roles[role_index]
+
+    stopping = (
+        run.abort_source or run.stop_requested.is_set() or run.stop_sent
+    )
+    # An interrupted exposure may carry either part of its identity.
+    # A supplied index or role must still agree with the stream.
+    needs_identity = not stopping and sample <= run.match_through
+    check_sample = needs_identity or frame.sample is not None
+    check_role = needs_identity or frame.role is not None
+    wrong_sample = type(frame.sample) is not int or frame.sample != sample
+
+    if (check_sample and wrong_sample) or (
+        check_role and frame.role != role
+    ):
+        msg = (
+            f'{camera.slot} frame {camera.received} supplied sample '
+            f'{frame.sample} role {frame.role}, expected sample {sample} '
+            f'role {role}.'
+        )
+        run.fault(msg)
+        run.match_through = min(run.match_through, offset)
+    elif stopping and (
+        run.capture_source == 'hardware'
+        or frame.sample is None
+        or frame.role is None
+    ):
+        run.match_through = min(run.match_through, offset)
+
+
+def _record_camera_fault(run, camera, event, *, ordered) -> None:
+    camera.frame_fault = True
+
+    if event is StreamEvent.OVERTRIGGER:
+        camera.overtriggers += 1
+        run.fault(
+            f'{camera.slot} reported an overtrigger.',
+            stop=run.stop_on_frame_fault,
+        )
+    elif event is StreamEvent.INPUT_GAP:
+        run.fault(
+            f'{camera.slot} counted input edges without a frame.',
+            stop=run.stop_on_frame_fault,
+        )
+    elif event is StreamEvent.OVERFLOW:
+        run.fault(
+            f'{camera.slot} reported buffer overflow.',
+            stop=run.stop_on_frame_fault,
+        )
+    elif event is StreamEvent.DISCONNECTED:
+        run.fault(f'Camera {camera.assignment.serial} disconnected.')
+    else:
+        raise ValueError('Unknown camera stream event.')
+
+    # Only an in-stream event establishes which frames preceded it.
+    prefix = camera.received // len(run.roles) if ordered else run.matched
+    run.match_through = min(run.match_through, prefix)
+
+
+def _record_stream_failure(run, camera, error) -> None:
+    camera.frame_fault = True
+    run.fault(f'{camera.slot} stream failed: {error}')
+
+    # A failed poll does not seal the camera queue. Keep draining
+    # until the stream confirms its end or the drain deadline expires.
+    complete = camera.received // len(run.roles)
+    run.match_through = min(run.match_through, complete)
+
+
+def _read_camera_batch(run, camera, reads, drain_timeout) -> list:
+    packets = []
+    # Amortize serial status latency across ready grab results. During
+    # drain, charge each read against the individual stream deadline.
+    deadline = time.monotonic() + 0.01 / len(run.cameras)
+
+    for _ in range(reads):
+        packet = None
+        try:
+            if not camera.frames_ended:
+                packet = camera.poll_frame(drain_timeout)
+            event = camera.stream.read_event()
+        except Exception as error:
+            packets.append((camera, packet, error))
+            break
+
+        packets.append((camera, packet, event))
+        if not isinstance(packet, Frame) or event:
+            break
+        if run.stop_requested.is_set() or time.monotonic() >= deadline:
+            break
+
+    return packets
+
+
+def _check_terminal_drain(run, camera, drain_timeout) -> None:
+    if camera.buffered_through is not None:
+        if camera.received <= camera.buffered_through:
+            return
+        prefix = camera.buffered_through // len(run.roles)
+        run.match_through = min(run.match_through, prefix)
+
+    # A camera cutoff leaves a finite queue of accepted exposures.
+    if camera.cutoff_failed_at is None:
+        return
+    deadline = camera.cutoff_failed_at + drain_timeout
+
+    if time.monotonic() >= deadline:
+        camera.frame_fault = True
+        msg = (
+            f'{camera.slot} supplied frames past the terminal drain '
+            'deadline.'
+        )
+        run.fault(msg)
+        camera.drained = True
+
+
+def _poll_cameras(run, drain_timeout, *, observe_device=False) -> bool:
+    packets = []
+    reads = 16 if observe_device else 1
+
+    for camera in run.cameras:
+        if camera.drained or camera.stream is None:
+            continue
+        if camera.arming is not None or camera.cutoff is not None:
+            continue
+
+        packets.extend(_read_camera_batch(run, camera, reads, drain_timeout))
+
+    frames = [
+        packet for _, packet, _ in packets if isinstance(packet, Frame)
+    ]
+    if observe_device:
+        _observe_execution(run, drain_timeout, bool(frames))
+
+    for camera, packet, event in packets:
+        if packet is StreamEvent.DRAINED:
+            camera.frames_ended = True
+            if not (run.terminal or run.stop_sent or run.abort_source):
+                camera.frame_fault = True
+                msg = (
+                    f'{camera.slot} ended before the synchronizer stopped.'
+                )
+                run.fault(msg)
+            complete = camera.received // len(run.roles)
+            run.match_through = min(run.match_through, complete)
+        elif isinstance(packet, Frame):
+            _receive_frame(run, camera, packet)
+            if run.terminal_drain_deadline is not None:
+                _check_terminal_drain(run, camera, drain_timeout)
+        elif packet is not None:
+            _record_camera_fault(run, camera, packet, ordered=True)
+
+        if isinstance(event, Exception):
+            _record_stream_failure(run, camera, event)
+        elif event is not None:
+            _record_camera_fault(run, camera, event, ordered=False)
+        elif camera.frames_ended:
+            camera.drained = True
+
+    return bool(frames)
+
+
+def _finish_poll(run, received) -> None:
+    run.update_matched()
+    if run.state != 'Finalized':
+        run.publish()
+
+    if not received:
+        time.sleep(0.005)
+
+
+def _finish_streams(run, transfer_deadline) -> None:
+    for camera in run.cameras:
+        if (
+            camera.drained
+            or camera.stream is None
+            or camera.arming is not None
+            or camera.reading is not None
+        ):
+            continue
+
+        grace_elapsed = (
+            run.terminal_drain_deadline is not None
+            and time.monotonic() >= run.terminal_drain_deadline
+        )
+        stop_input = (
+            run.stop_requested.is_set()
+            or not run.source_quiet
+            or grace_elapsed
+        )
+
+        if stop_input and not camera.cutoff_started:
+            camera.cutoff_started = True
+            camera.cutoff = start_device_operation(
+                camera.stream.stop_accepting_triggers,
+                f'capture-cutoff-{camera.slot}',
+            )
+
+        if camera.cutoff is not None:
+            if not camera.cutoff.done():
                 continue
-
-            del self.close_futures[id(device)]
+            completed = camera.cutoff
+            camera.cutoff = None
             try:
-                status = future.result()
-                if device is self.devices and status in QUIESCENT:
-                    self.status = status
-                    self.terminal = True
+                completed.result()
             except Exception as error:
-                self.unclosed_devices.append(device)
-                errors.append(f'Device cleanup failed: {error}')
+                msg = (
+                    f'{camera.slot} trigger cutoff failed: {error}. '
+                    'Draining available grab results.'
+                )
+                run.fault(msg)
+                run.match_through = run.matched
+                camera.cutoff_failed_at = time.monotonic()
 
-        return errors
+        if camera.finish_requested:
+            continue
 
-    def close_capture_devices(self):
-        cameras = [
-            camera
-            for camera in self.run.cameras
-            if camera.stream is not None or camera.adapter is not None
-        ]
-        errors = self.close_devices([*cameras, self.devices])
-        for message in errors:
-            self.run.fault(message)
+        camera.finish_requested = True
+        try:
+            camera.buffered_through = camera.stream.finish_by(
+                transfer_deadline
+            )
+        except Exception as error:
+            run.fault(f'{camera.slot} drain failed: {error}')
+            run.match_through = run.matched
 
-        return errors
 
-    def close_drained_cameras(self):
-        drained = [
-            camera
-            for camera in self.run.cameras
-            if camera.drained
-            and not camera.arming
-            and (camera.stream is not None or camera.adapter is not None)
-        ]
-        for error in self.close_devices(drained):
-            self.run.fault(error)
+def drain_streams(run, drain_timeout) -> None:
+    if run.state not in ('Draining', 'Finalized'):
+        run.transition('Draining')
 
-    def wait_pending_camera_ops(self):
-        run = self.run
-        timeout = run.controller.drain_timeout
+    transfer_deadline = time.monotonic() + drain_timeout
+    if run.terminal_drain_deadline is not None:
+        transfer_deadline = max(
+            transfer_deadline,
+            run.terminal_drain_deadline,
+        )
 
-        for camera in run.cameras:
-            if camera.reading is not None:
-                done, _ = wait([camera.reading], timeout=timeout)
-                if not done:
-                    msg = f'Camera read still pending for {camera.slot}.'
-                    raise ProjectError(msg, 409)
+    # FrameStart has no live edge counter. Give the SDK a bounded
+    # polling interval after its exposure and transfer grace.
+    deadline = transfer_deadline + drain_timeout
 
-            if camera.cutoff is not None:
-                done, _ = wait([camera.cutoff], timeout=timeout)
-                if not done:
+    recovering = not run.terminal
+    if recovering:
+        run.match_through = run.matched
+
+    run.source_quiet = run.terminal
+
+    while not run.terminal or not all(
+        camera.drained for camera in run.cameras
+    ):
+        _finish_streams(run, transfer_deadline)
+        if not run.terminal:
+            _observe_execution(run, drain_timeout)
+            if run.terminal:
+                deadline = time.monotonic() + drain_timeout
+
+        received = _poll_cameras(run, drain_timeout)
+        now = time.monotonic()
+
+        unread = [camera for camera in run.cameras if not camera.drained]
+        if now > deadline and (unread or not run.terminal):
+            for camera in unread:
+                if camera.reading is not None:
+                    msg = (
+                        f'Camera frame read still pending for '
+                        f'{camera.slot}.'
+                    )
+                    run.fault(msg)
+                if camera.cutoff is not None:
                     msg = (
                         f'Camera trigger cutoff still pending for '
                         f'{camera.slot}.'
                     )
-                    raise ProjectError(msg, 409)
-
-            if camera.arming is None:
-                continue
-            done, _ = wait([camera.arming], timeout=timeout)
-            if not done:
-                msg = f'Camera setup still pending for {camera.slot}.'
-                raise ProjectError(msg, 409)
-
-            try:
-                camera.arming.result()
-            except Exception as error:
-                run.fault(f'{camera.slot} arm failed: {error}')
-            camera.arming = None
-
-    def wait_pending_synchronizer_open(self):
-        if self.opening is None:
-            return False
-
-        run = self.run
-        done, _ = wait([self.opening], timeout=run.controller.drain_timeout)
-        if not done:
-            msg = 'Synchronizer connection is still pending.'
-            raise ProjectError(msg, 409)
-
-        opening, self.opening = self.opening, None
-        try:
-            self.devices = opening.result()
-        except Exception as error:
-            if isinstance(error, SynchronizerOpenError):
-                self.unclosed_devices.append(error.adapter)
-            run.fault(f'Synchronizer connection failed: {error}')
-            run.outcome = 'failure'
-        else:
-            self.unclosed_devices.append(self.devices)
-            self.apply_log = self.devices.transcript
-
-        return True
-
-    def observe(self):
-        status = self.devices.status()
-        if not isinstance(status, str) or not status:
-            raise ValueError('Missing synchronizer status.')
-
-        self.status = status
-        if self.first_status is None:
-            self.first_status = self.status
-
-        return self.status
-
-    def pending_exposure_seconds(self):
-        pending = (
-            camera.assignment.exposure_us
-            for camera in self.run.cameras
-            if camera.received < camera.expected
-        )
-        return max(pending, default=0) / 1_000_000
-
-    def remaining_illumination_seconds(self):
-        waveform = finite_waveform(self.run.document)
-        events = self.run.document['sequence']['events_per_sample']
-        camera_offsets = [
-            event['offset_us']
-            for event in events
-            if event['camera_outputs']
-        ]
-        last_camera_us = waveform.event_shift_us + max(
-            camera_offsets,
-            default=0,
-        )
-        remaining_us = float(waveform.end_us) - last_camera_us
-        return max(0.0, remaining_us / 1_000_000)
-
-    def observe_execution(self, frames_received=False):
-        run = self.run
-        controller = run.controller
-        previous = self.status
-        try:
-            status = self.observe()
-        except Exception as error:
-            run.fault(f'Cannot confirm synchronizer status: {error}')
-            status = None
-
-        active = status in ('ARMING', 'RUNNING', 'DISARMING')
-        start_requested = (
-            self.software_start_sent or run.capture['start'] == 'physical'
-        )
-        short_run = self.start_ready and start_requested and frames_received
-
-        if not self.started and (active or short_run):
-            self.started = True
-            if run.state == 'Armed':
-                run.transition('Acquiring')
-
-        # An ABORTED latch can outlive the previous run.
-        stale_abort = previous == status == 'ABORTED'
-        if stale_abort and not (self.started or self.stop_sent):
-            return
-
-        aborting = status in ('ABORT_REQUESTED', 'ABORTING', 'ABORTED')
-        if aborting and not self.stop_sent:
-            run.abort_source = run.abort_source or 'synchronizer'
-
-        stopped = self.stop_sent or run.abort_source == 'synchronizer'
-        execution_ended = self.started or stopped
-
-        if status == 'ABORTED' or (status == 'IDLE' and execution_ended):
-            if self.terminal_drain_deadline is None:
-                grace = controller.drain_timeout
-                if status == 'IDLE' and not stopped:
-                    # OpenSync can finish while the last shutter is open.
-                    grace += self.pending_exposure_seconds()
-                self.terminal_drain_deadline = time.monotonic() + grace
-            self.terminal = True
-        elif status not in (None, 'IDLE') and not (active or aborting):
-            run.fault(f'Unexpected synchronizer status: {status}')
-
-    def request_stop(self):
-        controller = self.run.controller
-        deadline = time.monotonic() + controller.drain_timeout
-        self.stop_sent = True
-        try:
-            self.devices.stop()
-        except Exception as error:
-            self.run.fault(f'Cannot confirm stop command: {error}')
-
-        return deadline
-
-    def receive(self, camera, frame):
-        run = self.run
-        camera.received += 1
-        try:
-            run.storage.stage_frame(camera, frame)
-        except ValueError as error:
-            msg = f'{camera.slot} invalid frame {camera.received}: {error}'
-            run.fault(msg)
-            prefix = (camera.received - 1) // len(run.roles)
-            run.match_through = min(run.match_through, prefix)
-
-        provisional = getattr(
-            camera.stream,
-            'requires_complete_sequence',
-            False,
-        )
-        if camera.received > camera.expected:
-            run.fault(
-                f'{camera.slot} supplied extra frames.',
-                stop=self.stop_on_frame_fault,
-            )
-            return
-
-        if provisional and frame.sample is None and frame.role is None:
-            offset = (camera.received - 1) // len(run.roles)
-            run.match_through = min(run.match_through, offset)
-            return
-
-        offset, role_index = divmod(camera.received - 1, len(run.roles))
-        sample = offset + 1
-        role = run.roles[role_index]
-
-        stopping = (
-            run.abort_source or run.stop_requested.is_set() or self.stop_sent
-        )
-        # An interrupted exposure may carry either part of its identity.
-        # A supplied index or role must still agree with the stream.
-        needs_identity = not stopping and sample <= run.match_through
-        check_sample = needs_identity or frame.sample is not None
-        check_role = needs_identity or frame.role is not None
-        wrong_sample = (
-            type(frame.sample) is not int or frame.sample != sample
-        )
-
-        if (check_sample and wrong_sample) or (
-            check_role and frame.role != role
-        ):
-            msg = (
-                f'{camera.slot} frame {camera.received} supplied sample '
-                f'{frame.sample} role {frame.role}, expected sample {sample} '
-                f'role {role}.'
-            )
-            run.fault(msg)
-            run.match_through = min(run.match_through, offset)
-        elif stopping and (
-            run.controller.capture_source == 'hardware'
-            or frame.sample is None
-            or frame.role is None
-        ):
-            run.match_through = min(run.match_through, offset)
-
-    def camera_fault(self, camera, event, *, ordered):
-        run = self.run
-        camera.frame_fault = True
-
-        if event is StreamEvent.OVERTRIGGER:
-            camera.overtriggers += 1
-            run.fault(
-                f'{camera.slot} reported an overtrigger.',
-                stop=self.stop_on_frame_fault,
-            )
-        elif event is StreamEvent.INPUT_GAP:
-            run.fault(
-                f'{camera.slot} counted input edges without a frame.',
-                stop=self.stop_on_frame_fault,
-            )
-        elif event is StreamEvent.OVERFLOW:
-            run.fault(
-                f'{camera.slot} reported buffer overflow.',
-                stop=self.stop_on_frame_fault,
-            )
-        elif event is StreamEvent.DISCONNECTED:
-            run.fault(f'Camera {camera.assignment.serial} disconnected.')
-        else:
-            raise ValueError('Unknown camera stream event.')
-
-        # Only an in-stream event establishes which frames preceded it.
-        prefix = camera.received // len(run.roles) if ordered else run.matched
-        run.match_through = min(run.match_through, prefix)
-
-    def stream_failed(self, camera, error):
-        run = self.run
-        camera.frame_fault = True
-        run.fault(f'{camera.slot} stream failed: {error}')
-
-        # A failed poll does not seal the camera queue. Keep draining
-        # until the stream confirms its end or the drain deadline expires.
-        complete = camera.received // len(run.roles)
-        run.match_through = min(run.match_through, complete)
-
-    def _read_camera_batch(self, camera, reads):
-        run = self.run
-        controller = run.controller
-        packets = []
-        # Amortize serial status latency across ready grab results. During
-        # drain, charge each read against the individual stream deadline.
-        deadline = time.monotonic() + 0.01 / len(run.cameras)
-
-        for _ in range(reads):
-            packet = None
-            try:
-                if not camera.frames_ended:
-                    packet = camera.poll_frame(controller.drain_timeout)
-                event = camera.stream.read_event()
-            except Exception as error:
-                packets.append((camera, packet, error))
-                break
-
-            packets.append((camera, packet, event))
-            if not isinstance(packet, Frame) or event:
-                break
-            if run.stop_requested.is_set() or time.monotonic() >= deadline:
-                break
-
-        return packets
-
-    def poll_cameras(self, *, observe_device=False):
-        run = self.run
-        packets = []
-        reads = 16 if observe_device else 1
-
-        for camera in run.cameras:
-            if camera.drained or camera.stream is None:
-                continue
-            if camera.arming is not None or camera.cutoff is not None:
-                continue
-
-            packets.extend(self._read_camera_batch(camera, reads))
-
-        frames = [
-            packet for _, packet, _ in packets if isinstance(packet, Frame)
-        ]
-        if observe_device:
-            self.observe_execution(bool(frames))
-
-        for camera, packet, event in packets:
-            if packet is StreamEvent.DRAINED:
-                camera.frames_ended = True
-                if not (self.terminal or self.stop_sent or run.abort_source):
-                    camera.frame_fault = True
-                    msg = (
-                        f'{camera.slot} ended before the synchronizer stopped.'
-                    )
                     run.fault(msg)
-                complete = camera.received // len(run.roles)
-                run.match_through = min(run.match_through, complete)
-            elif isinstance(packet, Frame):
-                self.receive(camera, packet)
-                if self.terminal_drain_deadline is not None:
-                    self.check_terminal_drain(camera)
-            elif packet is not None:
-                self.camera_fault(camera, packet, ordered=True)
-
-            if isinstance(event, Exception):
-                self.stream_failed(camera, event)
-            elif event is not None:
-                self.camera_fault(camera, event, ordered=False)
-            elif camera.frames_ended:
-                camera.drained = True
-
-        return bool(frames)
-
-    def check_terminal_drain(self, camera):
-        run = self.run
-        controller = run.controller
-        if camera.buffered_through is not None:
-            if camera.received <= camera.buffered_through:
-                return
-            prefix = camera.buffered_through // len(run.roles)
-            run.match_through = min(run.match_through, prefix)
-
-        # A camera cutoff leaves a finite queue of accepted exposures.
-        if getattr(camera.stream, 'stop_accepting_triggers', None) is not None:
-            if camera.cutoff_failed_at is None:
-                return
-            deadline = camera.cutoff_failed_at + controller.drain_timeout
-        else:
-            deadline = self.terminal_drain_deadline
-
-        if time.monotonic() >= deadline:
-            camera.frame_fault = True
             msg = (
-                f'{camera.slot} supplied frames past the terminal drain '
-                'deadline.'
+                'Drain deadline expired before all cameras confirmed '
+                'completion.'
             )
             run.fault(msg)
-            camera.drained = True
-
-    def finish_poll(self, received):
-        run = self.run
-        run.update_matched()
-        if run.state != 'Finalized':
-            run.controller._publish(run.snapshot())
-
-        if not received:
-            time.sleep(0.005)
-
-    def finish_streams(self, transfer_deadline):
-        run = self.run
-
-        for camera in run.cameras:
-            if (
-                camera.drained
-                or camera.arming is not None
-                or camera.reading is not None
-            ):
-                continue
-
-            grace_elapsed = (
-                self.terminal_drain_deadline is not None
-                and time.monotonic() >= self.terminal_drain_deadline
-            )
-            cutoff = getattr(camera.stream, 'stop_accepting_triggers', None)
-            stop_input = (
-                run.stop_requested.is_set()
-                or not self.source_quiet
-                or grace_elapsed
-            )
-
-            if cutoff is not None and stop_input and not camera.cutoff_started:
-                camera.cutoff_started = True
-                camera.cutoff = start_device_operation(
-                    cutoff,
-                    f'capture-cutoff-{camera.slot}',
-                )
-
-            if camera.cutoff is not None:
-                if not camera.cutoff.done():
-                    continue
-                completed, camera.cutoff = camera.cutoff, None
-                try:
-                    completed.result()
-                except Exception as error:
-                    msg = (
-                        f'{camera.slot} trigger cutoff failed: {error}. '
-                        'Draining available grab results.'
-                    )
-                    run.fault(msg)
-                    run.match_through = run.matched
-                    camera.cutoff_failed_at = time.monotonic()
-
-            if camera.finish_requested:
-                continue
-
-            camera.finish_requested = True
-            try:
-                finish_by = getattr(camera.stream, 'finish_by', None)
-                if finish_by is None:
-                    camera.buffered_through = camera.stream.finish()
-                else:
-                    camera.buffered_through = finish_by(transfer_deadline)
-            except Exception as error:
-                run.fault(f'{camera.slot} drain failed: {error}')
-                run.match_through = run.matched
-
-    def drain_streams(self):
-        run = self.run
-        controller = run.controller
-
-        if run.state not in ('Draining', 'Finalized'):
-            run.transition('Draining')
-
-        transfer_deadline = time.monotonic() + controller.drain_timeout
-        if self.terminal_drain_deadline is not None:
-            transfer_deadline = max(
-                transfer_deadline,
-                self.terminal_drain_deadline,
-            )
-
-        deadline = transfer_deadline
-        has_finish_by = any(
-            getattr(camera.stream, 'finish_by', None) for camera in run.cameras
-        )
-        if has_finish_by:
-            # FrameStart has no live edge counter. Give the SDK a bounded
-            # polling interval after its exposure and transfer grace.
-            deadline += controller.drain_timeout
-
-        recovering = not self.terminal
-        if recovering:
             run.match_through = run.matched
 
-        if not self.drain_deferred:
-            self.source_quiet = self.terminal
+            if recovering:
+                break
+            recovering = True
+            deadline = now + drain_timeout
 
-        deferred = 0
-        while not self.terminal or not all(
-            camera.drained for camera in run.cameras
+        _finish_poll(run, received)
+
+    run.update_matched()
+
+
+def monitor_capture(run, start_timeout, drain_timeout) -> None:
+    # Software starts expect timely execution evidence; physical starts
+    # wait indefinitely for OpenSync or an operator stop.
+    software_start = run.capture['start'] == 'software'
+    start_deadline = (
+        time.monotonic() + start_timeout + _pending_exposure_seconds(run)
+        if software_start
+        else None
+    )
+    completion_deadline = None
+    terminal_deadline = None
+
+    while not run.terminal:
+        waiting_for_start = run.state == 'Armed' and not run.started
+
+        if run.stop_requested.is_set():
+            run.abort_source = run.abort_source or 'operator'
+        stop_requested = run.stop_needed or run.stop_requested.is_set()
+        if stop_requested and not run.stop_sent:
+            terminal_deadline = _request_stop(run, drain_timeout)
+
+        received = _poll_cameras(run, drain_timeout, observe_device=True)
+        now = time.monotonic()
+
+        if (
+            waiting_for_start
+            and start_deadline is not None
+            and now >= start_deadline
+            and not run.abort_source
         ):
-            self.finish_streams(transfer_deadline)
-            if not self.terminal:
-                self.observe_execution()
-                if self.terminal:
-                    deadline = time.monotonic() + controller.drain_timeout
+            msg = (
+                'Start deadline expired without timely execution '
+                'evidence.'
+            )
+            run.fault(msg)
 
-            received = self.poll_cameras()
-            now = time.monotonic()
-
-            unread = [camera for camera in run.cameras if not camera.drained]
-            deferred = sum(
-                camera.arming is not None
-                or (camera.reading is not None and now >= deadline)
-                or (camera.cutoff is not None and now >= deadline)
-                for camera in unread
+        if run.started and run.capture['timing'] == 'free_run':
+            if completion_deadline is None:
+                periods = (
+                    run.capture['samples']
+                    + (run.capture['warm_up_triggers'] or 0)
+                )
+                duration = periods / run.capture['repetition_frequency_hz']
+                completion_deadline = now + duration + drain_timeout
+            elif now > completion_deadline and terminal_deadline is None:
+                run.fault('Free-run completion deadline expired.')
+        elif (
+            run.started
+            and run.capture['timing'] == 'hardware'
+            and terminal_deadline is None
+            and all(
+                camera.received >= camera.expected
+                for camera in run.cameras
+            )
+        ):
+            terminal_deadline = (
+                now
+                + _remaining_illumination_seconds(run)
+                + drain_timeout
             )
 
-            if now > deadline and (unread or not self.terminal):
-                for camera in unread:
-                    if camera.reading is not None:
-                        msg = (
-                            f'Camera frame read still pending for '
-                            f'{camera.slot}.'
-                        )
-                        run.fault(msg)
-                    if camera.cutoff is not None:
-                        msg = (
-                            f'Camera trigger cutoff still pending for '
-                            f'{camera.slot}.'
-                        )
-                        run.fault(msg)
+        if run.terminal:
+            if terminal_deadline is not None and now > terminal_deadline:
                 msg = (
-                    'Drain deadline expired before all cameras confirmed '
-                    'completion.'
+                    'Synchronizer terminal state observed after the '
+                    'deadline.'
                 )
                 run.fault(msg)
                 run.match_through = run.matched
+            run.update_matched()
+            break
 
-                if recovering:
-                    break
-                recovering = True
-                deadline = now + controller.drain_timeout
-
-            if self.terminal and len(unread) == deferred:
-                break
-
-            self.finish_poll(received)
-
-        run.update_matched()
-        self.drain_deferred = deferred > 0 or any(
-            camera.cutoff_started
-            and camera.cutoff_failed_at is None
-            and not camera.drained
-            for camera in run.cameras
-        )
-
-    def monitor(self):
-        run = self.run
-        controller = run.controller
-
-        # Software starts expect timely execution evidence; physical starts
-        # wait indefinitely for OpenSync or an operator stop.
-        software_start = run.capture['start'] == 'software'
-        start_deadline = (
-            time.monotonic()
-            + controller.start_timeout
-            + self.pending_exposure_seconds()
-            if software_start
-            else None
-        )
-        completion_deadline = None
-        terminal_deadline = None
-
-        while not self.terminal:
-            waiting_for_start = run.state == 'Armed' and not self.started
-
-            if run.stop_requested.is_set():
-                run.abort_source = run.abort_source or 'operator'
-            stop_requested = run.stop_needed or run.stop_requested.is_set()
-            if stop_requested and not self.stop_sent:
-                terminal_deadline = self.request_stop()
-
-            received = self.poll_cameras(observe_device=True)
-            now = time.monotonic()
-
-            if (
-                waiting_for_start
-                and start_deadline is not None
-                and now >= start_deadline
-                and not run.abort_source
-            ):
+        stopping = run.stop_needed or run.stop_requested.is_set()
+        if terminal_deadline is not None and now >= terminal_deadline:
+            if run.stop_sent:
                 msg = (
-                    'Start deadline expired without timely execution '
-                    'evidence.'
+                    'Drain deadline expired without a confirmed '
+                    'synchronizer stop.'
                 )
                 run.fault(msg)
-
-            if self.started and run.capture['timing'] == 'free_run':
-                if completion_deadline is None:
-                    periods = (
-                        run.capture['samples']
-                        + (run.capture['warm_up_triggers'] or 0)
-                    )
-                    duration = periods / run.capture['repetition_frequency_hz']
-                    completion_deadline = (
-                        now + duration + controller.drain_timeout
-                    )
-                elif now > completion_deadline and terminal_deadline is None:
-                    run.fault('Free-run completion deadline expired.')
-            elif (
-                self.started
-                and run.capture['timing'] == 'hardware'
-                and terminal_deadline is None
-                and all(
-                    camera.received >= camera.expected
-                    for camera in run.cameras
-                )
-            ):
-                terminal_deadline = (
-                    now
-                    + self.remaining_illumination_seconds()
-                    + controller.drain_timeout
-                )
-
-            if self.terminal:
-                if terminal_deadline is not None and now > terminal_deadline:
-                    msg = (
-                        'Synchronizer terminal state observed after the '
-                        'deadline.'
-                    )
-                    run.fault(msg)
-                    run.match_through = run.matched
-                run.update_matched()
                 break
+            if not stopping:
+                msg = (
+                    'Synchronizer did not reach a confirmed terminal '
+                    'state.'
+                )
+                run.fault(msg)
+                stopping = True
 
-            stopping = run.stop_needed or run.stop_requested.is_set()
-            if terminal_deadline is not None and now >= terminal_deadline:
-                if self.stop_sent:
-                    msg = (
-                        'Drain deadline expired without a confirmed '
-                        'synchronizer stop.'
-                    )
-                    run.fault(msg)
-                    break
-                if not stopping:
-                    msg = (
-                        'Synchronizer did not reach a confirmed terminal '
-                        'state.'
-                    )
-                    run.fault(msg)
-                    stopping = True
+        if stopping and not run.stop_sent:
+            terminal_deadline = _request_stop(run, drain_timeout)
+        elif run.abort_source:
+            disarm_deadline = now + drain_timeout
+            if terminal_deadline is None:
+                terminal_deadline = disarm_deadline
+            else:
+                terminal_deadline = min(terminal_deadline, disarm_deadline)
 
-            finishing = self.status == 'DISARMING' or run.abort_source
-            if stopping and not self.stop_sent:
-                terminal_deadline = self.request_stop()
-            elif finishing:
-                disarm_deadline = now + controller.drain_timeout
-                if terminal_deadline is None:
-                    terminal_deadline = disarm_deadline
-                else:
-                    terminal_deadline = min(terminal_deadline, disarm_deadline)
+        if terminal_deadline is not None and run.state != 'Draining':
+            run.transition('Draining')
 
-            if terminal_deadline is not None and run.state != 'Draining':
-                run.transition('Draining')
+        _finish_poll(run, received)
 
-            self.finish_poll(received)
 
-        self.drain_streams()
+def execute_capture(
+    run,
+    *,
+    device_factory,
+    start_timeout,
+    drain_timeout,
+    condition,
+) -> None:
+    open_devices(run, device_factory, start_timeout)
+    if run.stop_requested.is_set():
+        return
 
-    def execute(self):
-        self.open_devices()
-        if self.run.stop_requested.is_set():
-            return
+    if _observe_status(run) != 'IDLE':
+        msg = f'Synchronizer is not idle: {run.device_status}'
+        raise RuntimeError(msg)
 
-        if self.observe() not in QUIESCENT:
-            msg = f'Synchronizer is not quiescent: {self.status}'
-            raise RuntimeError(msg)
+    try:
+        prepare_devices(run, start_timeout, condition)
+    except Exception as error:
+        run.fault(f'Could not prepare or start devices: {error}')
+        run.match_through = run.matched
 
-        try:
-            self.prepare_devices()
-        except Exception as error:
-            self.run.fault(f'Could not prepare or start devices: {error}')
-            self.run.match_through = self.run.matched
-
-        try:
-            self.monitor()
-        finally:
-            if not (self.terminal or self.stop_sent):
-                self.request_stop()
+    try:
+        monitor_capture(run, start_timeout, drain_timeout)
+        drain_streams(run, drain_timeout)
+    finally:
+        if not (run.terminal or run.stop_sent):
+            _request_stop(run, drain_timeout)

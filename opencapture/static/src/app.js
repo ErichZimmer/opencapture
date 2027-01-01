@@ -73,8 +73,7 @@ function queueProjectUpdate(section, buildDraft) {
         const saved = await saveProjectSection(
             snapshot.project,
             section,
-            draft,
-            snapshot.profileRevision
+            draft
         );
         displayProject(saved);
         return saved.project;
@@ -197,12 +196,12 @@ async function openDialog(name, trigger) {
 
         if (name.endsWith('-profiles')) {
             const profiles = await request('/api/profiles');
-            await showProfiles(name, profiles, snapshot?.project, async function commitProfile(category, id, profile, revision) {
+            await showProfiles(name, profiles, snapshot?.project, async function commitProfile(category, id, profile) {
                 const path = '/api/profiles/' + encodeURIComponent(category) + '/' + encodeURIComponent(id);
                 if (profile === null) {
-                    await request(path, 'DELETE', {revision});
+                    await request(path, 'DELETE', {});
                 } else {
-                    await request(path, 'PUT', {revision, profile});
+                    await request(path, 'PUT', {profile});
                 }
 
                 if (snapshot) {
@@ -229,7 +228,6 @@ async function openDialog(name, trigger) {
         const devicePath = '/api/projects/' + encodeURIComponent(snapshot.project.id) + '/devices';
         const assigning = name === 'cameras' || name === 'synchronizer';
         const slot = trigger?.dataset.entry;
-        const previous = snapshot;
         const folderSummary = trigger?.closest('#project-tree details')?.querySelector('summary');
         let current = assigning ? await request(devicePath) : await readProject(snapshot.project.id);
         displayProject(current);
@@ -250,7 +248,6 @@ async function openDialog(name, trigger) {
                 current.project,
                 section,
                 draft,
-                current.profileRevision,
                 selectedIdentities
             );
             current = saved;
@@ -272,9 +269,6 @@ async function openDialog(name, trigger) {
         } else if (name === 'calibration') {
             return await showCalibration(current.project, saveCalibration, trigger);
         } else if (name === 'roi') {
-            if (previous.project.revision !== current.project.revision) {
-                throw new Error('The project changed. Select the camera again.');
-            }
             await showRegion(current, slot, save, trigger);
         } else if (name === 'cameras') {
             await showCameras(current, save, trigger, refreshDevices);

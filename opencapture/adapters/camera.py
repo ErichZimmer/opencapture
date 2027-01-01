@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from threading import Event
-from typing import Protocol, Self
+from typing import Self
 
 import numpy as np
 from PIL import Image
@@ -110,9 +110,9 @@ class StreamEvent(Enum):
     DRAINED = 'drained'
 
 
-class CameraStream(Protocol):
+class CameraStream(ABC):
     """
-    Own one camera's frames from arm through close.
+    Abstract base class owning one camera's frames from arm through close.
 
     Attributes
     ----------
@@ -120,29 +120,43 @@ class CameraStream(Protocol):
         Project camera slot alias (for example ``'cam0'``).
     serial : str
         Physical camera serial number.
-
-    Notes
-    -----
-    Optional hooks supported by the acquisition and calibration runners
-    include ``verify_ready()`` just before synchronizer arm, ``begin_read()``
-    for one outstanding asynchronous SDK read, ``stop_accepting_triggers()``
-    to halt new exposures without dropping queued frames, and
-    ``finish_by(deadline)`` for bounded draining.
-
-    Streams that confirm frame identity only after comparing final counts set
-    ``requires_complete_sequence``. Multi-camera calibration streams set
-    ``identifies_trigger_edges`` when they can identify each common trigger.
+    requires_complete_sequence : bool
+        ``True`` when frame identity is confirmed only after comparing final
+        sequence counts.
+    diagnostics : dict or None
+        Optional per-stream diagnostics dictionary recorded in the run report.
     """
 
     slot: str
     serial: str
+    requires_complete_sequence: bool = False
+    diagnostics: dict | None = None
 
+    def __init__(self, slot: str, serial: str) -> None:
+        self.slot = slot
+        self.serial = serial
+
+    @property
+    def identifies_trigger_edges(self) -> bool:
+        """
+        Whether the stream can identify each common hardware trigger edge.
+
+        Returns
+        -------
+        bool
+            ``True`` when each common trigger edge can be identified for
+            multi-camera calibration, ``False`` otherwise.
+        """
+        return False
+
+    @abstractmethod
     def arm(self) -> None:
         """
         Configure the camera for triggered capture and wait until ready.
         """
-        ...
+        pass
 
+    @abstractmethod
     def frame_size_bytes(self) -> int:
         """
         Return the size of one unpacked frame in host RAM, in bytes.
@@ -152,8 +166,9 @@ class CameraStream(Protocol):
         int
             Unpacked frame payload size in bytes.
         """
-        ...
+        pass
 
+    @abstractmethod
     def read_event(self) -> StreamEvent | None:
         """
         Return the next pending fault event without reading frame data.
@@ -163,8 +178,9 @@ class CameraStream(Protocol):
         StreamEvent or None
             Pending out-of-band stream event, or ``None`` if none is queued.
         """
-        ...
+        pass
 
+    @abstractmethod
     def read(self) -> Frame | StreamEvent | None:
         """
         Return the next owned frame, an ordered stream event, or ``None``.
@@ -176,8 +192,9 @@ class CameraStream(Protocol):
             ``role``, or ``None`` when unknown), a ``StreamEvent``, or
             ``None`` while waiting for data.
         """
-        ...
+        pass
 
+    @abstractmethod
     def finish(self) -> int | None:
         """
         Seal acquisition so ``read()`` drains frames and emits ``DRAINED``.
@@ -187,13 +204,54 @@ class CameraStream(Protocol):
         int or None
             Optional final hardware exposure count reported by the camera.
         """
-        ...
+        pass
 
+    @abstractmethod
     def close(self) -> None:
         """
         Release device resources; must support retry after partial failure.
         """
-        ...
+        pass
+
+    def verify_ready(self) -> None:
+        """
+        Verify the armed camera is idle and ready just before trigger arm.
+        """
+        pass
+
+    def counted_input_edges(self) -> int | None:
+        """
+        Return hardware trigger edges counted since arm, or ``None``.
+
+        Returns
+        -------
+        int or None
+            Observed hardware input trigger edge count, or ``None`` when
+            unsupported.
+        """
+        return None
+
+    def stop_accepting_triggers(self) -> None:
+        """
+        Halt new exposures without discarding already queued frames.
+        """
+        pass
+
+    def finish_by(self, deadline: float) -> int | None:
+        """
+        Seal acquisition with a monotonic drain deadline.
+
+        Parameters
+        ----------
+        deadline : float
+            Monotonic timestamp after which draining completes.
+
+        Returns
+        -------
+        int or None
+            Optional final hardware exposure count reported by the camera.
+        """
+        return self.finish()
 
 
 class CameraAdapter(ABC):
@@ -218,7 +276,8 @@ class CameraAdapter(ABC):
     the abstract hooks ``_check_bit_depth(pixel_format)``,
     ``_set_bit_depth(pixel_format)``, ``_check_resolution()`` (return the
     full sensor ``(width, height)`` in pixels for the active pixel format),
-    ``_check_roi(roi, resolution)``, and ``_set_roi(roi, resolution)``.
+    ``_check_roi(roi, resolution)``, ``_set_roi(roi, resolution)``, and
+    ``_set_exposure(exposure_us)``.
     ``roi`` is ``None`` or a dict with ``'xStart'``, ``'yStart'``,
     ``'xEnd'``, and ``'yEnd'`` keys, and ``resolution`` is
     ``(width, height)`` from ``_check_resolution()``.
@@ -227,9 +286,9 @@ class CameraAdapter(ABC):
     ``_check_binning(enabled)`` / ``_set_binning(enabled)`` /
     ``_verify_binning()`` for sensor binning, ``_check_gain(gain_db)`` /
     ``_set_gain(gain_db)`` for manual gain in dB (defaults reject nonzero
-    gain), ``_check_exposure(exposure_us)`` / ``_set_exposure(exposure_us)``
-    for exposure updates, and ``check_capture_timing(...)`` for live
-    readout-dependent timing checks.
+    gain), ``_check_exposure(exposure_us)`` for custom exposure validation,
+    and ``check_capture_timing(...)`` for live readout-dependent timing
+    checks.
     """
 
     @classmethod
@@ -326,8 +385,9 @@ class CameraAdapter(ABC):
             msg = f'Exposure {exposure_us} µs outside {low} to {high} µs.'
             raise ValueError(msg)
 
+    @abstractmethod
     def _set_exposure(self, exposure_us: float) -> None:
-        raise NotImplementedError
+        pass
 
     def _verify_binning(self) -> None:
         pass
@@ -457,6 +517,7 @@ class CameraAdapter(ABC):
         finally:
             self.close()
 
+    @abstractmethod
     def connect(self, assignment: dict) -> None:
         """
         Connect to the assigned physical camera in an idle state.
@@ -466,7 +527,7 @@ class CameraAdapter(ABC):
         assignment : dict
             Resolved camera assignment dictionary.
         """
-        raise NotImplementedError('Camera sessions are unsupported.')
+        pass
 
     def close(self) -> None:
         """
@@ -475,6 +536,7 @@ class CameraAdapter(ABC):
         pass
 
     @property
+    @abstractmethod
     def exposure_us(self) -> float:
         """
         Current camera exposure duration in microseconds.
@@ -484,9 +546,10 @@ class CameraAdapter(ABC):
         float
             Active exposure time in microseconds.
         """
-        raise NotImplementedError
+        pass
 
     @property
+    @abstractmethod
     def exposure_limits(self) -> tuple[float, float]:
         """
         Minimum and maximum supported exposure durations in microseconds.
@@ -496,9 +559,10 @@ class CameraAdapter(ABC):
         tuple of (float, float)
             ``(min_us, max_us)`` exposure bounds reported by the device.
         """
-        raise NotImplementedError
+        pass
 
     @property
+    @abstractmethod
     def pixel_format(self) -> str:
         """
         Active camera monochrome pixel format name.
@@ -508,7 +572,7 @@ class CameraAdapter(ABC):
         str
             Current pixel format (for example ``'Mono8'`` or ``'Mono12'``).
         """
-        raise NotImplementedError
+        pass
 
     def set_exposure(self, exposure_us: float) -> None:
         """
@@ -522,6 +586,7 @@ class CameraAdapter(ABC):
         self._check_exposure(exposure_us)
         self._set_exposure(exposure_us)
 
+    @abstractmethod
     def preview(self) -> Image.Image:
         """
         Acquire one software-triggered preview image from the open camera.
@@ -531,4 +596,4 @@ class CameraAdapter(ABC):
         PIL.Image.Image
             Preview image with ``info['sensorBits']`` populated.
         """
-        raise NotImplementedError
+        pass

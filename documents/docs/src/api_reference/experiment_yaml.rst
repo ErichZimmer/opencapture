@@ -2,7 +2,7 @@ Experiment YAML v2
 ==================
 
 OpenCapture uses a strict YAML 1.1/1.2 subset (``schema_version: 2``) shared
-by the CLI, browser workspace, simulator, and saved run snapshots.
+by the CLI, browser workspace, and saved run snapshots.
 
 Minimal example
 ---------------

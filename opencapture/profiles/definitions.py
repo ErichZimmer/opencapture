@@ -201,8 +201,10 @@ def _shutter_settings(payload, depths):
         exposure = payload.get('pivExposure')
         bounds = ('minExposureUs', 'maxExposureUs', 'defaultExposureUs')
         object_fields(exposure, bounds, bounds)
+
         for key in ('minExposureUs', 'maxExposureUs'):
             camera_exposure(exposure[key], f'PIV {key}')
+
         camera_exposure(
             exposure['defaultExposureUs'],
             'PIV default',
@@ -337,6 +339,7 @@ def _laser_profile(payload, identifier, name):
 
         _check_limits(payload, 'minFrequencyHz', 'fundamentalFrequencyHz')
         oscillators = (_oscillator(timings[0]), _oscillator(timings[1]))
+        
         return FlashlampLaserProfile(
             id=identifier,
             name=name,
@@ -349,6 +352,7 @@ def _laser_profile(payload, identifier, name):
 
     _check_limits(payload, 'minDurationUs', 'maxDurationUs')
     _check_limits(payload, 'minFrequencyHz', 'maxFrequencyHz')
+    
     return DiodeLaserProfile(
         id=identifier,
         name=name,

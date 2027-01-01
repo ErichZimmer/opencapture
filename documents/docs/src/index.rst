@@ -20,7 +20,7 @@ experiments can be reproduced and replicated.
          :link: users_guide/index
          :link-type: doc
 
-         Install OpenCapture, run a simulated capture, configure hardware, and
+         Install OpenCapture, inspect a sample project, configure hardware, and
          acquire PIV and calibration image sets.
 
          +++

@@ -1,12 +1,10 @@
 import csv
 import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import wait
 from contextlib import contextmanager
 from dataclasses import asdict
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
-from time import monotonic
 
 from filelock import Timeout
 from flask import Blueprint, jsonify
@@ -18,114 +16,21 @@ from ..experiment import (
     project_experiment,
     resolve_acquisition,
 )
-from ..host import capture_host_lock, start_device_operation
+from ..host import capture_host_lock
 from ..projects._records import write_record
 from ..projects.assignments import project_catalog
-from ..projects.folders import project_capture_lock, safe_child
+from ..projects.folders import safe_child
 from ..validation import ProjectError, object_fields
 from .controller import AcquisitionController, RunSnapshot
 from .hardware import HardwareDevices
-from .simulated import SimulatedDevices
 
 
 __all__ = [
-    'APPLY_CLEANUP_TIMEOUT',
-    'APPLY_CONNECT_TIMEOUT',
-    'APPLY_PROGRAM_TIMEOUT',
-    'IdleApply',
     'ProjectRun',
     'acquisition_routes',
     'frame_index',
     'indexed_frame',
 ]
-
-APPLY_CONNECT_TIMEOUT = 5.0
-APPLY_PROGRAM_TIMEOUT = 60.0
-APPLY_CLEANUP_TIMEOUT = 5.0
-
-
-class IdleApply:
-    def __init__(self, project: str, lock_path: Path | str | None) -> None:
-        self.project = project
-        self.owner = capture_host_lock(lock_path)
-        self.connected = threading.Event()
-        self.cancelled = threading.Event()
-        self.devices = None
-        self.operation = None
-        self.error = None
-        self.commands = []
-
-    def _program(self, factory, plan, connect_deadline):
-        selector = plan['synchronizer']['device']
-        try:
-            self.devices = factory(selector, transcript=self.commands)
-            self.connected.set()
-
-            if monotonic() >= connect_deadline:
-                msg = 'Synchronizer discovery or connection timed out.'
-                raise RuntimeError(msg)
-
-            if self.cancelled.is_set():
-                return
-
-            self.devices.send(plan, self.cancelled)
-        except SynchronizerOpenError as error:
-            self.devices = error.adapter
-            self.error = str(error)
-        except Exception as error:
-            self.error = str(error) or type(error).__name__
-        finally:
-            self.connected.set()
-            self._close()
-
-    def _close(self) -> None:
-        if self.devices is not None:
-            self.devices.close()
-            self.devices = None
-
-        self.owner.release()
-
-    def apply(self, factory: Callable, plan: dict) -> None:
-        try:
-            self.owner.acquire()
-        except Timeout as error:
-            raise ProjectError('The capture host is busy.', 409) from error
-
-        deadline = monotonic() + APPLY_CONNECT_TIMEOUT
-        self.operation = start_device_operation(
-            partial(self._program, factory, plan, deadline),
-            'synchronizer-idle-apply',
-        )
-
-        if not self.connected.wait(max(0.0, deadline - monotonic())):
-            self.cancelled.set()
-            if self.operation.done():
-                self.operation.result()
-
-            msg = 'Synchronizer discovery or connection timed out.'
-            raise RuntimeError(msg)
-
-        done, _ = wait([self.operation], timeout=APPLY_PROGRAM_TIMEOUT)
-        if not done:
-            self.cancelled.set()
-            msg = 'Synchronizer settings or cleanup timed out.'
-            raise RuntimeError(msg)
-
-        self.operation.result()
-
-    def finish(self) -> None:
-        if self.operation.done() and self.owner.is_locked:
-            self.operation = start_device_operation(
-                self._close,
-                'synchronizer-apply-cleanup',
-            )
-
-        done, _ = wait([self.operation], timeout=APPLY_CLEANUP_TIMEOUT)
-        if not done:
-            msg = 'Waiting for the outstanding synchronizer operation.'
-            raise RuntimeError(msg)
-
-        self.operation.result()
 
 
 @contextmanager
@@ -180,13 +85,22 @@ class ProjectRun:
         self,
         controller: AcquisitionController,
         project_folder: Path,
+        project_id: str,
+        run_id: str,
     ) -> None:
         self.controller = controller
         self.project_folder = project_folder
+        self.project_id = project_id
+        self.run_id = run_id
 
-    def response(self, snapshot: RunSnapshot) -> dict:
+    def snapshot(self) -> RunSnapshot:
+        return self.controller.snapshot(self.run_id)
+
+    def response(self, snapshot: RunSnapshot | None = None) -> dict:
+        if snapshot is None:
+            snapshot = self.snapshot()
+
         result = asdict(snapshot)
-        first_image = result.pop('first_image')
         saved = any(camera.saved for camera in snapshot.cameras)
 
         if saved:
@@ -194,9 +108,6 @@ class ProjectRun:
             result['image_folder'] = (
                 folder.relative_to(self.project_folder).as_posix()
             )
-            if first_image and Path(first_image).is_relative_to(folder):
-                relative = Path(first_image).relative_to(self.project_folder)
-                result['image'] = relative.as_posix()
 
         return result
 
@@ -243,31 +154,41 @@ def _load_project_acquisition(projects, project):
     return saved, catalog, plan
 
 
+def _illumination_summary(plan):
+    if plan['synchronizer']['laser_profile']['kind'] == 'diode':
+        for event in plan['sequence']['events_per_sample']:
+            if event['illumination_output']:
+                width = event['illumination_duration_us']
+                return f'Pulse length: {width:g} µs.'
+        return None
+
+    energy = plan['capture'].get('pulse_energy_percent')
+    if energy is not None:
+        return f'Pulse energy: {energy:g}%.'
+    return None
+
+
 class _CaptureSessions:
-    def __init__(self, projects, lock_path, demo, registry):
+    def __init__(
+        self,
+        projects,
+        lock_path,
+        registry,
+        device_factory=None,
+    ):
         self.projects = projects
         self.lock_path = lock_path
-        self.demo = demo
         self.registry = registry
-        self.source = 'simulated' if demo else 'hardware'
+        self.device_factory = device_factory
+        self.source = 'hardware'
 
-        self.sessions = {}
-        self.latest = {}
-        self.pending_reports = set()
-        self.preparing = {}
-        self.finished = {}
-        self.pending_apply = None
-
-        self.guard = threading.Lock()
-        self.admission = threading.Lock()
-        self.handoff = threading.Lock()
-        self.apply_guard = threading.Lock()
-        # One server may still owe a report when it starts another run here.
-        self.project_lock = cache(project_capture_lock)
+        self.lock = threading.Lock()
+        self.active_run: ProjectRun | None = None
+        self.latest_by_project: dict[str, dict] = {}
 
     def _device_factory(self, plan):
-        if self.demo:
-            return SimulatedDevices
+        if self.device_factory is not None:
+            return self.device_factory
 
         sync = plan['synchronizer']
         adapter = selected_synchronizer(
@@ -282,26 +203,8 @@ class _CaptureSessions:
             registry=self.registry,
         )
 
-    def _session(self, project, token):
-        key = (project, token)
-        if key not in self.sessions:
-            raise ProjectError('Unknown project capture.', 404)
-        return self.sessions[key]
-
-    def _finish_apply(self, project):
-        if self.pending_apply is None:
-            return
-
-        if self.pending_apply.owner.is_locked:
-            if self.pending_apply.project != project:
-                msg = 'The capture host is reserved by another project.'
-                raise ProjectError(msg, 409)
-            self.pending_apply.finish()
-
-        self.pending_apply = None
-
     def summary(self, project):
-        saved, _, plan = _load_project_acquisition(self.projects, project)
+        _, _, plan = _load_project_acquisition(self.projects, project)
         capture = plan['capture']
         cameras = plan['cameras']
         frames_per_sample = len(plan['sequence']['frame_roles'])
@@ -309,11 +212,9 @@ class _CaptureSessions:
         total_bytes = (
             None if any(size is None for size in estimates) else sum(estimates)
         )
-
         total_images = sum(camera['expected_frames'] for camera in cameras)
 
         return {
-            'revision': saved['revision'],
             'mode': capture['mode'],
             'camera_count': len(cameras),
             'samples': capture['samples'],
@@ -323,14 +224,10 @@ class _CaptureSessions:
         }
 
     def timing(self, project):
-        saved, catalog, plan = _load_project_acquisition(
-            self.projects,
-            project,
-        )
+        _, catalog, plan = _load_project_acquisition(self.projects, project)
         sequence = plan['sequence']
 
         return {
-            'revision': saved['revision'],
             'outputs': plan['synchronizer']['outputs'],
             'functions': catalog['outputFunctions'],
             'clock_params': sequence['clock_params'],
@@ -339,21 +236,8 @@ class _CaptureSessions:
             'trigger_skips': plan['capture']['trigger_skips'] or 0,
         }
 
-    def cleanup_apply(self, project):
-        if not self.apply_guard.acquire(blocking=False):
-            raise ProjectError('The capture host is busy.', 409)
-
-        try:
-            self._finish_apply(project)
-        except Exception as error:
-            msg = f'Synchronizer cleanup remains pending: {error}'
-            raise ProjectError(msg, 409) from error
-        finally:
-            self.apply_guard.release()
-
     def apply_settings(self, project, body):
-        revision = body['revision']
-        with self.projects.capture_project(project, revision) as folder:
+        with self.projects.capture_project(project) as folder:
             library = self.projects.library.read()
             plan = load_project_plan(
                 folder,
@@ -367,7 +251,6 @@ class _CaptureSessions:
 
             sync = plan['synchronizer']
             timing = {
-                'revision': revision,
                 'adapter': sync['profile']['adapter'],
                 'device': sync['device'],
                 'clock_params': plan['sequence']['clock_params'],
@@ -377,248 +260,142 @@ class _CaptureSessions:
             write_record(timing_path, timing)
 
         result = {'source': self.source, 'ready': False, 'commands': []}
-        if plan['synchronizer']['laser_profile']['kind'] == 'diode':
-            events = plan['sequence']['events_per_sample']
-            width = next(
-                event['illumination_duration_us']
-                for event in events
-                if event['illumination_output']
-            )
-            result['illumination'] = f'Pulse length: {width:g} µs.'
-        else:
-            energy = plan['capture'].get('pulse_energy_percent')
-            if energy is not None:
-                result['illumination'] = f'Pulse energy: {energy:g}%.'
+        illumination = _illumination_summary(plan)
+        if illumination:
+            result['illumination'] = illumination
 
-        if not self.apply_guard.acquire(blocking=False):
-            raise ProjectError('The capture host is busy.', 409)
-
+        host = capture_host_lock(self.lock_path)
         try:
-            self._finish_apply(project)
-            applying = IdleApply(project, self.lock_path)
+            host.acquire()
+        except Timeout as error:
+            raise ProjectError('The capture host is busy.', 409) from error
 
-            try:
-                applying.apply(self._device_factory(plan), plan)
-            finally:
-                result['commands'] = [
-                    {**record, 'raw': list(record.get('raw', []))}
-                    for record in applying.commands.copy()
-                ]
-                if applying.owner.is_locked:
-                    self.pending_apply = applying
-                if applying.error:
-                    result['error'] = applying.error
-
-            result['ready'] = 'error' not in result
-        except ProjectError:
-            raise
+        commands = []
+        devices = None
+        try:
+            factory = self._device_factory(plan)
+            devices = factory(
+                plan['synchronizer']['device'],
+                transcript=commands,
+            )
+            devices.send(plan)
+            result['ready'] = True
+        except SynchronizerOpenError as error:
+            devices = error.adapter
+            result['error'] = str(error)
         except Exception as error:
-            cause = result.get('error', '')
-            result['error'] = f'{cause} {error}'.strip()
-            if self.pending_apply is not None:
-                result['error'] += ' Host reserved until cleanup succeeds.'
-                result['cleanup_required'] = True
+            result['error'] = str(error) or type(error).__name__
         finally:
-            self.apply_guard.release()
+            if devices is not None:
+                try:
+                    devices.close()
+                except Exception as close_error:
+                    if 'error' not in result:
+                        result['ready'] = False
+                        result['error'] = str(close_error)
+            host.release()
+            result['commands'] = [
+                {**record, 'raw': list(record.get('raw', []))}
+                for record in commands
+            ]
 
         return result
 
     def current(self, project):
-        selected = {}
-        captures = {}
-        reservation = self.pending_apply
+        with self.lock:
+            active = self.active_run
+            cached = self.latest_by_project.get(project)
 
-        if (
-            reservation
-            and reservation.project == project
-            and reservation.owner.is_locked
-        ):
-            captures['apply_cleanup_required'] = True
-
-        with self.guard:
-            reports = [
-                (token, self._session(project, token))
-                for owner, token in self.pending_reports
-                if owner == project
-            ]
-
-            key = (project, 'run')
-            if key in self.preparing:
-                captures['run'] = self.preparing[key]
-            else:
-                token = self.latest.get(key)
-                if token is not None:
-                    selected['run'] = (self._session(project, token), token)
-
-        for kind, (active, token) in selected.items():
-            captures[kind] = active.response(active.controller.snapshot(token))
-
-        if reports:
-            captures['pending_reports'] = [
-                active.response(active.controller.snapshot(token))
-                for token, active in reports
-            ]
-
-        return captures
-
-    def _prepare_run(self, project, token, body):
-        revision = body['revision']
-        with self.projects.capture_project(project, revision) as folder:
-            library = self.projects.library.read()
-            roots = {'projects': folder}
-            destination = {'root': 'projects', 'folder': 'images'}
-            plan = load_project_plan(
-                folder,
-                roots,
-                destination,
-                start=body.get('start', 'software'),
-                synchronizer_profiles=library['profiles'],
-                camera_profiles=library['cameraProfiles'],
-                laser_profiles=library['laserProfiles'],
-            )
-
-            resolved = plan.as_dict()
-            controller = AcquisitionController(
-                roots,
-                self._device_factory(resolved),
-                self.lock_path,
-                capture_source=self.source,
-            )
-            active = ProjectRun(controller, folder)
-
-            # Project reads can block. Order just the hardware handoff
-            # against cancellation of the submitted UUID.
-            with self.handoff:
-                key = (project, token)
-                if key in self.finished:
-                    return self.finished[key], 200
-
-                snapshot = controller.start(
-                    token,
-                    plan,
-                    project_lock=self.project_lock(folder),
-                )
-
-                with self.guard:
-                    previous = self.latest.get((project, 'run'))
-                    if previous is not None:
-                        earlier = self._session(project, previous)
-                        earlier_snapshot = earlier.controller.snapshot(
-                            previous,
-                        )
-                        if earlier_snapshot.report_pending:
-                            self.pending_reports.add((project, previous))
-
-                    self.sessions[key] = active
-                    self.latest[project, 'run'] = token
-
-        return active.response(snapshot), 201
+        if active is not None and active.project_id == project:
+            return {'run': active.response()}
+        if cached is not None:
+            return {'run': cached}
+        return {}
 
     def start(self, project, token, body):
-        key = (project, token)
-        project_key = (project, 'run')
+        with self.lock:
+            active = self.active_run
+            if active is not None:
+                if active.project_id == project and active.run_id == token:
+                    return active.response(), 200
+                if active.snapshot().state != 'Finalized':
+                    raise ProjectError('The capture host is busy.', 409)
+                self.latest_by_project[active.project_id] = active.response()
+                self.active_run = None
 
-        with self.admission:
-            with self.guard:
-                if key in self.finished:
-                    return self.finished[key], 200
-                if key in self.sessions:
-                    active = self.sessions[key]
-                    snapshot = active.controller.snapshot(token)
-                    return active.response(snapshot), 200
+            with self.projects.capture_project(project) as folder:
+                library = self.projects.library.read()
+                roots = {'projects': folder}
+                destination = {'root': 'projects', 'folder': 'images'}
+                plan = load_project_plan(
+                    folder,
+                    roots,
+                    destination,
+                    start=body.get('start', 'software'),
+                    synchronizer_profiles=library['profiles'],
+                    camera_profiles=library['cameraProfiles'],
+                    laser_profiles=library['laserProfiles'],
+                )
 
-            previous = self.latest.get(project_key)
-            try:
-                if previous is not None:
-                    active = self._session(project, previous)
-                    snapshot = active.controller.snapshot(previous)
-                    if (
-                        snapshot.state != 'Finalized'
-                        or snapshot.cleanup_required
-                    ):
-                        raise ProjectError('The capture host is busy.', 409)
+                resolved = plan.as_dict()
+                controller = AcquisitionController(
+                    roots,
+                    self._device_factory(resolved),
+                    self.lock_path,
+                    capture_source=self.source,
+                )
+                snapshot = controller.start(token, plan)
+                run = ProjectRun(controller, folder, project, token)
+                self.active_run = run
+                response = run.response(snapshot)
+                self.latest_by_project[project] = response
 
-                with self.guard:
-                    if key in self.finished:
-                        return self.finished[key], 200
-                    self.preparing[project_key] = {
-                        'run_id': token,
-                        'state': 'Preparing',
-                        'cameras': [],
-                    }
-
-                return self._prepare_run(project, token, body)
-            except Exception as error:
-                with self.guard:
-                    if key not in self.sessions and key not in self.finished:
-                        self.finished[key] = {
-                            'run_id': token,
-                            'state': 'Finalized',
-                            'outcome': 'failure',
-                            'faults': [str(error)],
-                            'cameras': [],
-                        }
-                raise
-            finally:
-                with self.guard:
-                    self.preparing.pop(project_key, None)
+            return response, 201
 
     def status(self, project, token):
-        with self.guard:
-            if (project, token) in self.finished:
-                return self.finished[project, token]
+        with self.lock:
+            active = self.active_run
+            cached = self.latest_by_project.get(project)
 
-            pending = self.preparing.get((project, 'run'))
-            if pending and pending['run_id'] == token:
-                return pending
+        if (
+            active is not None
+            and active.project_id == project
+            and active.run_id == token
+        ):
+            response = active.response()
+            if response['state'] == 'Finalized':
+                with self.lock:
+                    self.latest_by_project[project] = response
+            return response
 
-            active = self._session(project, token)
+        if cached is not None and cached.get('run_id') == token:
+            return cached
 
-        return active.response(active.controller.snapshot(token))
+        raise ProjectError('Unknown project capture.', 404)
 
     def stop(self, project, token):
-        key = (project, token)
+        with self.lock:
+            active = self.active_run
 
-        with self.handoff:
-            with self.guard:
-                if key not in self.sessions:
-                    if key not in self.finished:
-                        self.finished[key] = {
-                            'run_id': token,
-                            'state': 'Finalized',
-                            'outcome': 'abort',
-                            'stop_requested': True,
-                            'cleanup_required': False,
-                            'cameras': [],
-                        }
-
-                    project_key = (project, 'run')
-                    pending = self.preparing.get(project_key)
-                    if pending and pending['run_id'] == token:
-                        del self.preparing[project_key]
-                    return self.finished[key]
-
-                active = self._session(project, token)
+        if (
+            active is None
+            or active.project_id != project
+            or active.run_id != token
+        ):
+            raise ProjectError('Unknown project capture.', 404)
 
         snapshot = active.controller.stop(token)
-        if snapshot.cleanup_required or snapshot.report_pending:
-            active.controller.retry_cleanup(token)
-            snapshot = active.controller.snapshot(token)
-            if not snapshot.report_pending:
-                with self.guard:
-                    self.pending_reports.discard(key)
-
-        return active.response(snapshot)
+        response = active.response(snapshot)
+        with self.lock:
+            self.latest_by_project[project] = response
+        return response
 
     def busy_projects(self):
-        with self.guard:
-            busy = {project for project, _ in self.preparing}
-            for (project, token), session_run in self.sessions.items():
-                snapshot = session_run.controller.snapshot(token)
-                if snapshot.uses_project:
-                    busy.add(project)
-
-        return busy
+        with self.lock:
+            active = self.active_run
+        if active is not None and active.snapshot().uses_project:
+            return {active.project_id}
+        return set()
 
 
 class _CaptureAPI:
@@ -632,14 +409,9 @@ class _CaptureAPI:
     def requested_timing(self, project):
         return jsonify(self.service.timing(project))
 
-    def cleanup_apply(self, project):
-        object_fields(self.payload(), ())
-        self.service.cleanup_apply(project)
-        return '', 204
-
     def apply_settings(self, project):
         body = self.payload()
-        object_fields(body, ('revision', 'start'), ('revision',))
+        object_fields(body, ('start',), ())
         return jsonify(self.service.apply_settings(project, body))
 
     def current(self, project):
@@ -647,7 +419,7 @@ class _CaptureAPI:
 
     def start(self, project, run_id):
         body = self.payload()
-        object_fields(body, ('revision', 'start'), ('revision',))
+        object_fields(body, ('start',), ())
         data, code = self.service.start(project, str(run_id), body)
         return jsonify(data), code
 
@@ -662,16 +434,17 @@ class _CaptureAPI:
 def acquisition_routes(
     projects,
     lock_path: Path | str | None,
-    demo: bool,
     payload: Callable[[], dict],
     registry: AdapterRegistry | None = None,
+    *,
+    device_factory: Callable | None = None,
 ) -> tuple[Blueprint, Callable[[], set[str]]]:
     api = Blueprint(
         'capture',
         __name__,
         url_prefix='/api/projects/<project>/capture',
     )
-    service = _CaptureSessions(projects, lock_path, demo, registry)
+    service = _CaptureSessions(projects, lock_path, registry, device_factory)
     handlers = _CaptureAPI(service, payload)
 
     api.add_url_rule(
@@ -683,11 +456,6 @@ def acquisition_routes(
         '/timing',
         view_func=handlers.requested_timing,
         methods=['GET'],
-    )
-    api.add_url_rule(
-        '/apply/cleanup',
-        view_func=handlers.cleanup_apply,
-        methods=['POST'],
     )
     api.add_url_rule(
         '/apply',

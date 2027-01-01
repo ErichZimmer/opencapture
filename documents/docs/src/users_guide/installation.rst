@@ -101,13 +101,6 @@ Run OpenCapture without arguments to launch the browser workspace at
 
    opencapture
 
-Pass ``--demo`` to practice workflows with simulated cameras and a simulated
-OpenSync synchronizer:
-
-.. code-block:: console
-
-   opencapture serve --demo --port 5107
-
 Pass ``--verify-state`` to check every file under ``~/.opencapture/`` against
 its SHA-256 manifest:
 

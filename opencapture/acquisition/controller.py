@@ -1,8 +1,8 @@
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Protocol
 
 from filelock import Timeout
 
@@ -14,10 +14,17 @@ from ..adapters.camera import (
 )
 from ..adapters.synchronizer import SynchronizerOpenError
 from ..host import capture_host_lock
-from ..projects.folders import reserve_capture_project
 from ..validation import ProjectError, settings_changes
-from ._execution import QUIESCENT, _Camera, _RunExecution
-from ._storage import _RunStorage, _timestamp
+from ._execution import _Camera, close_capture_devices, execute_capture
+from ._storage import (
+    close_dataset,
+    discard_incomplete_buffer,
+    persist_report,
+    prepare_dataset,
+    save_buffered_frames,
+    timestamp,
+)
+from .buffer import CaptureBuffer
 from .camera import ResolvedCamera
 
 
@@ -27,15 +34,14 @@ __all__ = [
     'CameraStream',
     'CaptureDevices',
     'Frame',
-    'QUIESCENT',
     'RunSnapshot',
     'StreamEvent',
 ]
 
 
-class CaptureDevices(Protocol):
+class CaptureDevices(ABC):
     """
-    Own the synchronizer connection and open a stream for each assignment.
+    Abstract base class owning a synchronizer connection and camera streams.
 
     The device factory opens the requested selector and exposes command
     ``transcript``, camera ``diagnostics``, and ``camera_adapters``.
@@ -56,10 +62,12 @@ class CaptureDevices(Protocol):
         stream creation.
     """
 
-    transcript: list
-    diagnostics: dict
-    camera_adapters: dict
+    def __init__(self, transcript: list | None = None) -> None:
+        self.transcript = [] if transcript is None else transcript
+        self.diagnostics = {}
+        self.camera_adapters = {}
 
+    @abstractmethod
     def status(self) -> str:
         """
         Query and return the current synchronizer firmware state.
@@ -67,11 +75,11 @@ class CaptureDevices(Protocol):
         Returns
         -------
         str
-            Observed firmware state string (for example ``'IDLE'``,
-            ``'RUNNING'``, or ``'ABORTED'``).
+            Normalized synchronizer state (``'IDLE'`` or ``'RUNNING'``).
         """
-        ...
+        pass
 
+    @abstractmethod
     def program_until_stopped(
         self,
         plan: dict,
@@ -87,14 +95,16 @@ class CaptureDevices(Protocol):
         stop_requested : threading.Event or None, optional
             Cancellation event polled between programming steps.
         """
-        ...
+        pass
 
+    @abstractmethod
     def arm_sequence(self) -> None:
         """
         Arm the loaded timing sequence on the synchronizer.
         """
-        ...
+        pass
 
+    @abstractmethod
     def open_camera(self, camera: dict) -> CameraStream:
         """
         Create an unarmed ``CameraStream`` for one assigned camera.
@@ -109,14 +119,16 @@ class CaptureDevices(Protocol):
         CameraStream
             Unarmed stream bound to ``camera``.
         """
-        ...
+        pass
 
+    @abstractmethod
     def start(self) -> None:
         """
         Issue a software start command to the armed synchronizer.
         """
-        ...
+        pass
 
+    @abstractmethod
     def stop(self) -> str | None:
         """
         Issue a stop command and return any observed terminal status.
@@ -127,8 +139,9 @@ class CaptureDevices(Protocol):
             Confirmed terminal synchronizer state if immediately observed,
             or ``None`` when termination settles via ``status()``.
         """
-        ...
+        pass
 
+    @abstractmethod
     def close(self) -> str | None:
         """
         Release device connections; must be idempotent and safe to retry.
@@ -138,7 +151,7 @@ class CaptureDevices(Protocol):
         str or None
             Last observed quiescent synchronizer state, if available.
         """
-        ...
+        pass
 
 
 @dataclass(frozen=True)
@@ -193,20 +206,14 @@ class RunSnapshot:
         Most recently observed synchronizer firmware state.
     stop_requested : bool
         Whether an operator stop has been requested.
-    abort_source : {'operator', 'synchronizer'} or None
+    abort_source : {'operator'} or None
         Origin of an abort, if aborted.
     cameras : tuple of CameraCounts
         Per-camera counts in slot order.
     faults : tuple of str
         Ordered diagnostic messages for faults observed during the run.
     terminal_confirmed : bool
-        Whether the synchronizer reached a confirmed quiescent state.
-    cleanup_required : bool
-        Whether the host lock stays held awaiting ``retry_cleanup``.
-    report_pending : bool
-        Whether final report publication remains pending.
-    first_image : str or None
-        Path to the first confirmed saved TIFF image, if any.
+        Whether the synchronizer reached a confirmed idle state.
     buffered_frames : int, optional
         Frames currently held in RAM before flushing to disk.
     discarded_frames : int, optional
@@ -225,9 +232,6 @@ class RunSnapshot:
     cameras: tuple[CameraCounts, ...]
     faults: tuple[str, ...]
     terminal_confirmed: bool
-    cleanup_required: bool
-    report_pending: bool
-    first_image: str | None
     buffered_frames: int = 0
     discarded_frames: int = 0
 
@@ -239,14 +243,9 @@ class RunSnapshot:
         Returns
         -------
         bool
-            ``True`` while the run is active or still has pending cleanup or
-            report publication.
+            ``True`` while the run is not yet finalized.
         """
-        return (
-            self.state != 'Finalized'
-            or self.cleanup_required
-            or self.report_pending
-        )
+        return self.state != 'Finalized'
 
 
 def _camera_counts(camera):
@@ -260,14 +259,16 @@ def _camera_counts(camera):
     )
 
 
-class _Run:
-    def __init__(self, run_id, plan, controller):
+class _CaptureRun:
+    def __init__(self, run_id, plan, *, capture_source, on_publish):
         self.run_id = run_id
         self.plan = plan
-        self.controller = controller
+        self.capture_source = capture_source
+        self.on_publish = on_publish
         self.document = plan.as_dict()
         self.capture = self.document['capture']
         self.roles = self.document['sequence']['frame_roles']
+        self.stop_on_frame_fault = self.capture['on_overtrigger'] == 'stop'
 
         self.cameras = [
             _Camera(ResolvedCamera.from_record(row))
@@ -277,7 +278,7 @@ class _Run:
         self.cancel_preparation = threading.Event()
 
         self.state = 'Preparing'
-        self.timestamps = {'Preparing': _timestamp()}
+        self.timestamps = {'Preparing': timestamp()}
         self.outcome = None
         self.faults = []
         self.abort_source = None
@@ -287,35 +288,42 @@ class _Run:
         self.matched = 0
         self.completed = 0
 
-        self.execution = _RunExecution(self)
-        self.storage = _RunStorage(self)
+        self.devices = None
+        self.opening = None
+        self.source_quiet = False
+        self.apply_log = []
+        self.diagnostics = {}
+        self.first_status = None
+        self.device_status = None
+        self.start_ready = False
+        self.started = False
+        self.stop_sent = False
+        self.terminal = False
+        self.requires_complete_sequence = False
+        self.software_start_sent = False
+        self.terminal_drain_deadline = None
+
+        self.buffer = CaptureBuffer(camera.slot for camera in self.cameras)
+        self.discarded_frames = 0
+        self.dataset = None
+        self.dataset_closed = False
+
+    def publish(self):
+        self.on_publish(self.snapshot())
 
     def update_matched(self):
         received = min((camera.received for camera in self.cameras), default=0)
         self.matched = min(self.match_through, received // len(self.roles))
 
-    def acquire(self, image_layout):
-        if not self.storage.prepare(image_layout):
-            return
-
-        self.execution.execute()
-
     def snapshot(self):
-        storage = self.storage
-        execution = self.execution
-        folder = str(storage.dataset.folder) if storage.dataset else None
-        owns_host = (
-            self.controller._active is self and self.controller.host.is_locked
-        )
-
+        folder = str(self.dataset.folder) if self.dataset else None
         completed = self.completed
         if (
             self.state != 'Finalized'
-            and not execution.requires_complete_sequence
+            and not self.requires_complete_sequence
         ):
             completed = self.matched
 
-        finalized = self.state == 'Finalized'
         return RunSnapshot(
             self.run_id,
             self.state,
@@ -323,52 +331,47 @@ class _Run:
             completed,
             self.capture['samples'],
             folder,
-            execution.status,
+            self.device_status,
             self.stop_requested.is_set(),
             self.abort_source,
             tuple(_camera_counts(camera) for camera in self.cameras),
             tuple(self.faults),
-            execution.terminal,
-            finalized and owns_host,
-            finalized and storage.report_pending,
-            storage.first_image,
-            storage.buffer.count,
-            storage.discarded_frames,
+            self.terminal,
+            self.buffer.count,
+            self.discarded_frames,
         )
 
     def report(self):
         snapshot = self.snapshot()
-        execution = self.execution
-        storage = self.storage
         return {
             'schema_version': 1,
             'run_id': self.run_id,
-            'capture_source': self.controller.capture_source,
-            'synchronizer_apply': execution.apply_log,
-            'camera_diagnostics': execution.diagnostics,
+            'capture_source': self.capture_source,
+            'synchronizer_apply': self.apply_log,
+            'camera_diagnostics': self.diagnostics,
             'state': self.state,
             'outcome': self.outcome,
             'completed_samples': self.completed,
             'samples': snapshot.samples,
             'cameras': {item.slot: asdict(item) for item in snapshot.cameras},
             'timestamps': self.timestamps.copy(),
-            'started': execution.started,
-            'first_device_status': execution.first_status,
-            'last_device_status': execution.status,
-            'terminal_confirmed': execution.terminal,
+            'started': self.started,
+            'first_device_status': self.first_status,
+            'last_device_status': self.device_status,
+            'terminal_confirmed': self.terminal,
             'stop_requested': self.stop_requested.is_set(),
             'abort_source': self.abort_source,
             'faults': self.faults.copy(),
             'experiment': 'experiment.yaml',
             'frame_index': 'frames.csv',
             'buffer_in_ram': True,
-            'discarded_frames': storage.discarded_frames,
+            'discarded_frames': self.discarded_frames,
         }
 
     def transition(self, state):
         self.state = state
-        self.timestamps[state] = _timestamp()
-        self.controller._publish(self.snapshot())
+        self.timestamps[state] = timestamp()
+        self.publish()
 
     def fault(self, message, *, stop=True):
         if message not in self.faults:
@@ -376,8 +379,6 @@ class _Run:
         self.stop_needed |= stop
 
     def finalize(self):
-        storage = self.storage
-        execution = self.execution
         self.update_matched()
 
         if self.stop_requested.is_set():
@@ -385,7 +386,7 @@ class _Run:
 
         if not self.abort_source:
             for camera in self.cameras:
-                stored = len(storage.buffer.frames[camera.slot])
+                stored = len(self.buffer.frames[camera.slot])
                 mismatch = (
                     camera.received != camera.expected
                     or stored != camera.expected
@@ -406,62 +407,15 @@ class _Run:
             self.outcome = 'failure'
         elif self.abort_source:
             self.outcome = 'abort'
-        elif (
-            execution.started
-            and execution.terminal
-            and execution.status == 'IDLE'
-        ):
+        elif self.started and self.terminal and self.device_status == 'IDLE':
             self.outcome = 'success'
         else:
             self.fault('Synchronizer completion was not confirmed.')
             self.outcome = 'failure'
 
-        storage.buffer.complete = self.outcome == 'success'
+        self.buffer.complete = self.outcome == 'success'
         self.state = 'Finalized'
-        self.timestamps[self.state] = _timestamp()
-
-
-def _retry_pending_report(controller, run_id, pending):
-    storage = pending.storage
-    try:
-        storage.close_writer(terminate=True)
-        storage.close_dataset()
-        storage.persist_report()
-    except Exception as error:
-        msg = f'Could not publish the final report: {error}'
-        controller._publish(pending.snapshot())
-        raise ProjectError(msg, 409) from error
-
-    with controller.condition:
-        storage.report_pending = False
-        del controller._pending_reports[run_id]
-        controller._publish(pending.snapshot())
-
-
-def _finish_deferred_cleanup(run):
-    storage = run.storage
-    execution = run.execution
-
-    if execution.drain_deferred:
-        execution.drain_streams()
-        if execution.drain_deferred:
-            msg = 'Camera streams have not finished draining.'
-            raise RuntimeError(msg)
-
-        errors = execution.close_capture_devices()
-        storage.report_pending = True
-        if errors:
-            raise RuntimeError(' '.join(errors))
-
-    storage.close_writer(terminate=True)
-    storage.discard_incomplete_buffer()
-    if storage.buffer.count > 0:
-        storage.save_buffered()
-        storage.report_pending = True
-    storage.close_dataset()
-    if storage.report_pending:
-        storage.persist_report()
-        storage.report_pending = False
+        self.timestamps[self.state] = timestamp()
 
 
 class AcquisitionController:
@@ -470,9 +424,8 @@ class AcquisitionController:
 
     Concurrent and repeated intents for an existing ID return its snapshot.
     ``stop`` signals the worker and ``wait`` returns the published final
-    outcome. ``retry_cleanup`` releases a reservation held after a cleanup
-    fault. Recorded captures buffer eligible frames in RAM during acquisition
-    and automatically flush them to TIFF files when finalizing.
+    outcome. Recorded captures buffer eligible frames in RAM during
+    acquisition and automatically flush them to TIFF files when finalizing.
 
     Parameters
     ----------
@@ -484,15 +437,12 @@ class AcquisitionController:
     lock_path : Path or str or None, optional
         Path to the cross-process capture-host lock file.
     capture_source : str, optional
-        Source label written to ``run.yaml`` (for example ``'hardware'`` or
-        ``'simulated'``).
+        Source label written to ``run.yaml`` (for example ``'hardware'``).
     start_timeout : float, optional
         Seconds allowed for device open, camera arming, and software-start
         evidence.
     drain_timeout : float, optional
         Seconds allowed for stream drain, trigger cutoff, and device close.
-    write_timeout : float, optional
-        Seconds allowed for each bounded metadata storage request.
     """
 
     def __init__(
@@ -504,7 +454,6 @@ class AcquisitionController:
         capture_source: str = 'unspecified',
         start_timeout: float = 5.0,
         drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
-        write_timeout: float = 5.0,
     ) -> None:
         self.roots = dict(roots)
         self.device_factory = device_factory
@@ -512,14 +461,10 @@ class AcquisitionController:
         self.host = capture_host_lock(lock_path)
         self.start_timeout = start_timeout
         self.drain_timeout = drain_timeout
-        self.write_timeout = write_timeout
 
         self.condition = threading.Condition()
         self._active = None
-        self._pending_reports = {}
         self._snapshots = {}
-        self._project_locks = {}
-        self._cleanup_lock = threading.Lock()
 
     def _publish(self, snapshot):
         with self.condition:
@@ -529,13 +474,6 @@ class AcquisitionController:
                 and self._active.stop_requested.is_set()
             ):
                 snapshot = replace(snapshot, stop_requested=True)
-
-            stale_lock = (
-                not snapshot.uses_project
-                and snapshot.run_id in self._project_locks
-            )
-            if stale_lock:
-                self._project_locks.pop(snapshot.run_id).release()
 
             if self._snapshots.get(snapshot.run_id) != snapshot:
                 self._snapshots[snapshot.run_id] = snapshot
@@ -547,7 +485,6 @@ class AcquisitionController:
         plan,
         *,
         image_layout: str | None = None,
-        project_lock=None,
     ) -> RunSnapshot:
         """
         Start a finite acquisition run or return the existing snapshot.
@@ -560,8 +497,6 @@ class AcquisitionController:
             Validated, frozen experiment capture plan.
         image_layout : {'Per camera', 'Single folder'} or None, optional
             Override the TIFF output directory layout from ``plan``.
-        project_lock : FileLock or None, optional
-            Per-project lock held until the run stops using project files.
 
         Returns
         -------
@@ -585,7 +520,12 @@ class AcquisitionController:
             if self._active is not None:
                 raise ProjectError('The capture host is busy.', 409)
 
-            run = _Run(run_id, plan, self)
+            run = _CaptureRun(
+                run_id,
+                plan,
+                capture_source=self.capture_source,
+                on_publish=self._publish,
+            )
             if not run.capture['save_tiffs']:
                 msg = 'Enable Save TIFFs to run a recorded capture.'
                 raise ProjectError(msg)
@@ -606,10 +546,6 @@ class AcquisitionController:
 
             try:
                 self.host.acquire()
-                if project_lock is not None:
-                    reserve_capture_project(project_lock)
-                    self._project_locks[run_id] = project_lock
-
                 self._active = run
                 self._publish(initial)
                 worker.start()
@@ -620,8 +556,6 @@ class AcquisitionController:
                 if worker.ident is None:
                     self._active = None
                     self._snapshots.pop(run_id, None)
-                    if run_id in self._project_locks:
-                        self._project_locks.pop(run_id).release()
                     self.host.release()
                 else:
                     run.cancel_preparation.set()
@@ -639,132 +573,72 @@ class AcquisitionController:
                 return
 
         try:
-            run.acquire(image_layout)
+            if prepare_dataset(run, self.roots, image_layout):
+                execute_capture(
+                    run,
+                    device_factory=self.device_factory,
+                    start_timeout=self.start_timeout,
+                    drain_timeout=self.drain_timeout,
+                    condition=self.condition,
+                )
         except SynchronizerOpenError as error:
-            run.execution.unclosed_devices.append(error.adapter)
             run.fault(str(error))
+            try:
+                error.adapter.close()
+            except Exception:
+                pass
         except Exception as error:
             run.fault(str(error) or type(error).__name__)
         finally:
             self._finalize_worker(run)
 
     def _finalize_worker(self, run):
-        execution = run.execution
-        storage = run.storage
+        try:
+            if run.state != 'Draining':
+                run.transition('Draining')
 
-        if run.state != 'Draining':
-            run.transition('Draining')
+            close_capture_devices(run, self.drain_timeout)
 
-        if not execution.drain_deferred and not execution.unclosed_devices:
-            execution.close_capture_devices()
-        elif execution.has_pending_camera_ops():
-            execution.close_drained_cameras()
+            with self.condition:
+                run.finalize()
+                discard_incomplete_buffer(run)
 
-        devices_closed = execution.devices_closed
-        with self.condition:
-            run.finalize()
-            if devices_closed:
-                storage.discard_incomplete_buffer()
+            if run.buffer.count > 0:
+                try:
+                    save_buffered_frames(run)
+                except Exception as error:
+                    run.fault(f'Could not save buffered TIFFs: {error}')
+                    run.outcome = 'failure'
+                    run.buffer.clear()
 
-        can_flush = (
-            devices_closed
-            and not storage.writer_closing
-            and not execution.drain_deferred
-        )
-        if can_flush and storage.buffer.count > 0:
-            try:
-                storage.save_buffered()
-            except Exception as error:
-                run.fault(f'Could not save buffered TIFFs: {error}')
-                run.outcome = 'failure'
-                storage.buffer.clear()
-
-        if can_flush:
-            storage.close_dataset()
-
-        self._save_final_report(run)
-
-        released = False
-        if devices_closed and storage.writer is None:
+            close_dataset(run)
+            self._save_final_report(run)
+        except Exception as error:
+            run.fault(str(error) or type(error).__name__)
+            if run.state != 'Finalized':
+                with self.condition:
+                    run.finalize()
+            run.buffer.clear()
+            close_dataset(run)
+            self._save_final_report(run)
+        finally:
             try:
                 self.host.release()
-                released = True
             except Exception as error:
                 run.fault(f'Capture host release failed: {error}')
                 run.outcome = 'failure'
                 self._save_final_report(run)
 
-        with self.condition:
-            if released:
-                self._active = None
-                if storage.report_pending:
-                    self._pending_reports[run.run_id] = run
-            self._publish(run.snapshot())
-
-    def _save_final_report(self, run):
-        try:
-            run.storage.persist_report()
-            run.storage.report_pending = False
-        except Exception as error:
-            run.fault(f'Could not finalize dataset: {error}')
-            run.outcome = 'failure'
-            run.storage.report_pending = True
-
-    def retry_cleanup(self, run_id: str) -> None:
-        """
-        Retry idempotent close and release after a finalized cleanup fault.
-
-        A successful return confirms host release and report publication.
-
-        Parameters
-        ----------
-        run_id : str
-            Identifier of the finalized run awaiting cleanup.
-
-        Raises
-        ------
-        ProjectError
-            With status 404 if ``run_id`` is unknown, or status 409 if the
-            run has not finalized yet or if hardware or storage cleanup
-            remains pending.
-        """
-        with self._cleanup_lock:
-            with self.condition:
-                snapshot = self.snapshot(run_id)
-                if snapshot.state != 'Finalized':
-                    msg = 'Wait for the run to finalize before cleanup.'
-                    raise ProjectError(msg, 409)
-
-                pending = self._pending_reports.get(run_id)
-                run = self._active
-                if pending is None and (run is None or run.run_id != run_id):
-                    return
-
-            if pending is not None:
-                _retry_pending_report(self, run_id, pending)
-                return
-
-            execution = run.execution
-            execution.wait_pending_camera_ops()
-            if execution.wait_pending_synchronizer_open():
-                run.storage.report_pending = True
-
-            if execution.unclosed_devices:
-                run.storage.report_pending = True
-            errors = execution.close_devices(execution.unclosed_devices)
-            if errors:
-                raise ProjectError(' '.join(errors), 409)
-
-            try:
-                _finish_deferred_cleanup(run)
-                self.host.release()
-            except Exception as error:
-                msg = f'Capture host cleanup failed: {error}'
-                raise ProjectError(msg, 409) from error
-
             with self.condition:
                 self._active = None
                 self._publish(run.snapshot())
+
+    def _save_final_report(self, run):
+        try:
+            persist_report(run)
+        except Exception as error:
+            run.fault(f'Could not finalize dataset: {error}')
+            run.outcome = 'failure'
 
     def snapshot(self, run_id: str) -> RunSnapshot:
         """

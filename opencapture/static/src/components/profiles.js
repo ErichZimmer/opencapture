@@ -627,7 +627,7 @@ export async function showProfiles(kind, library, project, commit, trigger) {
             await prompt.showUntilClosed(cancel);
 
             if (confirmed) {
-                await commit(category, identifier, null, library.revision);
+                await commit(category, identifier, null);
                 await dialog.close();
             }
         } catch (error) {
@@ -669,7 +669,7 @@ export async function showProfiles(kind, library, project, commit, trigger) {
             }
         }
 
-        await commit(category, identifier, draft(), library.revision);
+        await commit(category, identifier, draft());
     }, 'Profile could not be saved');
 
     const save = dialog.footer.querySelector('.oc-primary');

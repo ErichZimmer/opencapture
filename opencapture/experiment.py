@@ -1,4 +1,4 @@
-import json
+import copy
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -190,18 +190,18 @@ def _read_yaml(path):
 @dataclass(frozen=True, slots=True)
 class CapturePlan:
     """
-    Immutable JSON snapshot of a validated and resolved acquisition plan.
+    Immutable snapshot of a validated and resolved acquisition plan.
 
     Resolvers construct ``CapturePlan`` instances only after validating all
     capture settings, hardware profiles, routing, and waveforms.
 
     Attributes
     ----------
-    snapshot : str
-        Canonical JSON serialization of the resolved plan.
+    snapshot : dict
+        Deep-copied dictionary of the resolved plan.
     """
 
-    snapshot: str
+    snapshot: dict
 
     def as_dict(self) -> dict:
         """
@@ -210,9 +210,9 @@ class CapturePlan:
         Returns
         -------
         dict
-            Deserialized copy of ``snapshot``.
+            Deep copy of ``snapshot``.
         """
-        return json.loads(self.snapshot)
+        return copy.deepcopy(self.snapshot)
 
 
 def _canonical_numbers(value):
@@ -558,7 +558,7 @@ def resolve_experiment(
     Returns
     -------
     CapturePlan
-        Immutable JSON snapshot of the validated acquisition plan.
+        Immutable snapshot of the validated acquisition plan.
 
     Raises
     ------
@@ -608,7 +608,7 @@ def resolve_experiment(
         'destination': {**destination, 'path': str(folder)},
         **resolve_acquisition(document, directory),
     }
-    return CapturePlan(json.dumps(snapshot, sort_keys=True, allow_nan=False))
+    return CapturePlan(copy.deepcopy(snapshot))
 
 
 def resolve_acquisition(

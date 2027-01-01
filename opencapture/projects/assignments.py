@@ -225,6 +225,7 @@ def _index_category(definitions, category):
         ):
             msg = f'Invalid or duplicate {category} ID in the device catalog.'
             raise ProjectError(msg, 409)
+        
         values[identifier] = record
 
     return values
@@ -379,6 +380,7 @@ def remember_assignment(project: dict, section: str, ids: dict) -> None:
             }
             if key == 'cameraDevices':
                 record['defaultProfileId'] = None
+                
             records.append(record)
 
         saved[key] = records

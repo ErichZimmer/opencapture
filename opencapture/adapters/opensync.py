@@ -14,7 +14,6 @@ __all__ = [
     'IncompleteReply',
     'MAX_SCPI_REPLY_BYTES',
     'OpenSyncAdapter',
-    'QUIESCENT',
     'SCPI_REPLY_TIMEOUT',
     'exchange_scpi',
     'open_serial_port',
@@ -27,8 +26,15 @@ __all__ = [
 
 SCPI_REPLY_TIMEOUT = 1.5
 MAX_SCPI_REPLY_BYTES = 4096
-QUIESCENT = ('IDLE', 'ABORTED')
-_STOP_IN_PROGRESS = (*QUIESCENT, 'ABORT_REQUESTED', 'ABORTING')
+_RAW_QUIESCENT = ('IDLE', 'ABORTED')
+_RAW_ACTIVE = (
+    'ARMING',
+    'RUNNING',
+    'DISARMING',
+    'ABORT_REQUESTED',
+    'ABORTING',
+)
+_STOP_IN_PROGRESS = (*_RAW_QUIESCENT, 'ABORT_REQUESTED', 'ABORTING')
 _PICO_USB_ID = (0x2E8A, 0x000A)
 _SCPI_ERROR_PREFIX = re.compile(r'^[+-]?\d+\s*,\s*"')
 _LEVEL_COMMAND = re.compile(r':PULS([1-8]):OUTP:LEV (?:LVT|LVTTL|TTL)')
@@ -99,7 +105,8 @@ def exchange_scpi(port, command: str, transcript: list | None = None) -> str:
                     record,
                 )
 
-        fields = next(csv.reader([error]), [])
+        rows = list(csv.reader([error]))
+        fields = rows[0] if rows else []
         if not fields or not fields[0].strip().lstrip('+-').isdigit():
             msg = f'Invalid OpenSync acknowledgement: {error!r}'
             raise RuntimeError(msg)
@@ -144,7 +151,8 @@ def send_pulse_commands(
 
 
 def opensync_identity(reply: str) -> tuple[str, str] | None:
-    fields = next(csv.reader([reply]), [])
+    rows = list(csv.reader([reply]))
+    fields = rows[0] if rows else []
     model = [field.strip().casefold() for field in fields[:2]]
     if len(fields) != 4 or model != ['openpiv', 'opensync']:
         return None
@@ -152,6 +160,7 @@ def opensync_identity(reply: str) -> tuple[str, str] | None:
     serial = fields[2].strip()
     if not serial:
         raise ValueError('No stable serial number was reported.')
+    
     return serial, fields[3].strip()
 
 
@@ -182,6 +191,7 @@ def scan_opensync() -> tuple[list[dict], list[str]]:
             if device_id in devices or device_id in ambiguous:
                 devices.pop(device_id, None)
                 ambiguous.add(device_id)
+                
                 msg = f'Multiple OpenSync ports reported serial {serial}.'
                 raise ValueError(msg)
 
@@ -200,6 +210,14 @@ def scan_opensync() -> tuple[list[dict], list[str]]:
     return list(devices.values()), issues
 
 
+def format_us(microseconds: float) -> str:
+    rounded = round(microseconds, 3)
+    if rounded.is_integer():
+        return f'{int(rounded)}US'
+    text = f'{rounded:.3f}'.rstrip('0').rstrip('.')
+    return f'{text}US'
+
+
 def pulse_buffer(channel: int, edges) -> str:
     if len(edges) not in (2, 4):
         msg = 'OpenSync requires one or two pulses per enabled output.'
@@ -214,9 +232,9 @@ def pulse_buffer(channel: int, edges) -> str:
             raise ProjectError(msg)
 
         if rising > previous:
-            parts.extend(('OFF', f'{(rising - previous) * 1e6:.12g}US'))
+            parts.extend(('OFF', format_us((rising - previous) * 1e6)))
 
-        parts.extend(('ON', f'{(falling - rising) * 1e6:.12g}US'))
+        parts.extend(('ON', format_us((falling - rising) * 1e6)))
         previous = falling
 
     return ','.join(parts)
@@ -241,7 +259,7 @@ def pulse_settings(clock: dict, pulses: dict) -> list[tuple[str, object]]:
     period = clock['period'] * 1_000_000
     settings = [
         (':PULS0:DIV', clock['divider']),
-        (':PULS0:PER', f'{period:.12g}US'),
+        (':PULS0:PER', format_us(period)),
         (':PULS0:BCO', clock['bcounter']),
         (':PULS0:PCO', clock['pcounter']),
         (':PULS0:OCO', clock['ocounter']),
@@ -393,8 +411,8 @@ class OpenSyncAdapter(SynchronizerAdapter):
     def load(self, clock_params: dict, pulse_params: dict) -> None:
         self.loaded = False
         settings = pulse_settings(clock_params, pulse_params)
-        status = exchange_scpi(self.port, ':DEV:STAT?', self.transcript)
-        if status not in QUIESCENT:
+        status = self._get_raw_status(record=True)
+        if status not in _RAW_QUIESCENT:
             msg = f'OpenSync must be idle. It reported {status}.'
             raise RuntimeError(msg)
 
@@ -412,7 +430,7 @@ class OpenSyncAdapter(SynchronizerAdapter):
     def arm(self) -> None:
         if not self.loaded:
             raise RuntimeError('Load the OpenSync timing before arming.')
-        if self.status() not in QUIESCENT:
+        if self._get_raw_status() not in _RAW_QUIESCENT:
             msg = 'OpenSync left idle before the cameras were ready.'
             raise RuntimeError(msg)
 
@@ -420,8 +438,18 @@ class OpenSyncAdapter(SynchronizerAdapter):
         self.armed = True
         exchange_scpi(self.port, ':PULS0:STAT 1', self.transcript)
 
-    def status(self) -> str:
-        return exchange_scpi(self.port, ':DEV:STAT?')
+    def _get_raw_status(self, *, record: bool = False) -> str:
+        transcript = self.transcript if record else None
+        return exchange_scpi(self.port, ':DEV:STAT?', transcript)
+
+    def _get_status(self) -> str:
+        raw = self._get_raw_status()
+        if raw in _RAW_QUIESCENT:
+            return 'IDLE'
+        if raw in _RAW_ACTIVE:
+            return 'RUNNING'
+        msg = f'Unexpected OpenSync firmware status: {raw!r}.'
+        raise ValueError(msg)
 
     def start(self) -> None:
         if not self.armed:
@@ -444,23 +472,23 @@ class OpenSyncAdapter(SynchronizerAdapter):
             exchange_scpi(self.port, ':DEV:STOP', self.transcript)
         except CommandRejected:
             # Firmware rejects STOP when an abort is already in progress.
-            if self.status() not in _STOP_IN_PROGRESS:
+            if self._get_raw_status() not in _STOP_IN_PROGRESS:
                 raise
 
     def _disarm_sequence(self) -> str | None:
         if not self.owns_sequence:
             return None
 
-        status = exchange_scpi(self.port, ':DEV:STAT?', self.transcript)
-        if status not in QUIESCENT:
+        status = self._get_raw_status(record=True)
+        if status not in _RAW_QUIESCENT:
             msg = f'OpenSync has not confirmed stop: {status}.'
             raise RuntimeError(msg)
 
         exchange_scpi(self.port, ':PULS0:STAT 0', self.transcript)
         self.owns_sequence = False
         self.armed = False
-        self.cleanup_status = status
-        return status
+        self.cleanup_status = 'IDLE'
+        return 'IDLE'
 
     def stop(self) -> str | None:
         if not self.owns_sequence:
@@ -493,20 +521,20 @@ class OpenSyncAdapter(SynchronizerAdapter):
             self._serial = None
 
     def _stop_connected_sequence(self):
-        status = self.status()
+        status = self._get_raw_status()
         armed_idle = self.armed and status == 'IDLE'
         if armed_idle or status not in _STOP_IN_PROGRESS:
             self._request_stop()
-            status = self.status()
+            status = self._get_raw_status()
 
         deadline = time.monotonic() + 4
-        while status not in QUIESCENT:
+        while status not in _RAW_QUIESCENT:
             if time.monotonic() >= deadline:
                 msg = 'OpenSync did not confirm that acquisition stopped.'
                 raise RuntimeError(msg)
 
             time.sleep(0.025)
-            status = self.status()
+            status = self._get_raw_status()
 
         return self._disarm_sequence()
 
@@ -514,7 +542,11 @@ class OpenSyncAdapter(SynchronizerAdapter):
         try:
             if self.owns_sequence:
                 if self.port is not None and self.port.is_open:
-                    if self.armed and self.status() not in QUIESCENT:
+                    active = (
+                        self.armed
+                        and self._get_raw_status() not in _RAW_QUIESCENT
+                    )
+                    if active:
                         return self._stop_connected_sequence()
 
                     return self._disarm_sequence()

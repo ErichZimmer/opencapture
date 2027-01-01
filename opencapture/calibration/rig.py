@@ -1,26 +1,24 @@
-import math
+import logging
 from collections import deque
 from time import monotonic
 
-import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from ..validation import (
     ProjectError,
     camera_exposure,
-    check_camera_output,
     check_device_exposure,
-    saved_camera_output,
 )
 
 
 __all__ = [
-    'FixtureRig',
     'HardwareCaptureRig',
     'SynchronizationLost',
     'camera_records',
     'project_exposures',
 ]
+
+LOG = logging.getLogger(__name__)
 
 
 class SynchronizationLost(Exception):
@@ -63,181 +61,6 @@ def camera_records(workspace: dict) -> list[dict]:
         })
 
     return records
-
-
-def _fixture_output(slot, record, profile):
-    output = saved_camera_output(record)
-    check_camera_output(slot, output, profile)
-
-    bits = int(output['bitDepth'][4:])
-    factor = 2 if output['sensorBinning'] else 1
-    width, height = 640 // factor, 384 // factor
-    roi = record.get('roi') or {
-        'xStart': 0,
-        'yStart': 0,
-        'xEnd': width,
-        'yEnd': height,
-    }
-    if roi['xEnd'] > width:
-        raise ProjectError(f'{slot}: X end exceeds {width}.')
-    if roi['yEnd'] > height:
-        raise ProjectError(f'{slot}: Y end exceeds {height}.')
-
-    gain_db = max(-120, min(120, output['gainDb']))
-    return roi, bits, factor, gain_db
-
-
-def _project_target(x, y, dx, dy, factor):
-    projected_x = 78 + x * (1 - y * 0.00024) + y * 0.12 + dx
-    projected_y = 36 + y - x * 0.032 + dy
-    return projected_x / factor, projected_y / factor
-
-
-class FixtureRig:
-    source = 'Fixture cameras'
-    sync_available = True
-    supports_trigger = True
-    min_rate = 0
-    max_rate = 30.0
-
-    def __init__(self, workspace: dict) -> None:
-        self.cameras = camera_records(workspace)
-        self.exposures = project_exposures(workspace)
-        self.limits = {}
-        self.outputs = {}
-
-        profiles = {
-            row['id']: row for row in workspace['opensync']['cameraProfiles']
-        }
-        for camera in workspace['project']['cameras']:
-            slot = camera['slot']
-            device_id = camera['deviceId']
-            profile = profiles[camera['profileId']]
-            self.limits[device_id] = (
-                max(1, math.ceil(profile.get('minExposureUs') or 1)),
-                profile.get('maxExposureUs'),
-            )
-            record = workspace['cameraFiles'][slot]
-            self.outputs[device_id] = _fixture_output(slot, record, profile)
-
-        self.trigger_count = 0
-        self.pending = deque()
-        self.mode = None
-        self.period = None
-        self.due = 0.0
-
-    def open(self) -> None:
-        pass
-
-    def preview(self, device_id: str) -> Image.Image:
-        return self._image(device_id, int(monotonic() * 3))
-
-    def _image(self, device_id, pose):
-        index = next(
-            i
-            for i, camera in enumerate(self.cameras)
-            if camera['deviceId'] == device_id
-        )
-        phase = (pose % 60) * math.tau / 60
-        dx = 7 * math.sin(phase) + index * 12
-        dy = 5 * math.cos(phase) - index * 3
-
-        exposure_ratio = self.exposures[device_id] / 300
-        gain = min(2.1, max(0.08, math.sqrt(exposure_ratio)))
-        roi, bits, factor, gain_db = self.outputs[device_id]
-        gain *= 10 ** (gain_db / 20)
-
-        width = roi['xEnd'] - roi['xStart']
-        height = roi['yEnd'] - roi['yStart']
-        dx -= roi['xStart'] * factor
-        dy -= roi['yStart'] * factor
-
-        image = Image.new('L', (width, height), 34)
-        drawing = ImageDraw.Draw(image)
-        corners = [
-            _project_target(0, 0, dx, dy, factor),
-            _project_target(490, 0, dx, dy, factor),
-            _project_target(490, 318, dx, dy, factor),
-            _project_target(0, 318, dx, dy, factor),
-        ]
-        drawing.polygon(corners, fill=191)
-
-        for row in range(9):
-            for col in range(14):
-                x, y = _project_target(
-                    24 + 34 * col,
-                    23 + 34 * row,
-                    dx,
-                    dy,
-                    factor,
-                )
-                r = (7.3 - 0.09 * row) / factor
-                drawing.ellipse((x - r, y - r, x + r, y + r), fill=26)
-                if row == 4 and col == 6:
-                    span = r * 1.8
-                    drawing.line((x - span, y, x + span, y), fill=26, width=3)
-                    drawing.line((x, y - span, x, y + span), fill=26, width=3)
-
-        levels = [min(255, round(value * gain)) for value in range(256)]
-        image = image.point(levels)
-        if bits > 8:
-            pixels = np.asarray(image, dtype=np.uint16) << (bits - 8)
-            image = Image.fromarray(pixels)
-            image.info['sensorBits'] = bits
-
-        return image
-
-    def start(self, mode: str, rate: float | None) -> None:
-        self.pending.clear()
-        self.mode = mode
-        self.period = None
-        if mode == 'timed':
-            self.period = 1 / rate
-            self.due = monotonic() + self.period
-
-    def software_trigger(self) -> None:
-        if self.mode == 'triggered':
-            self.trigger_count += 1
-            self.pending.append(self.trigger_count)
-
-    def next_group(self):
-        if self.mode == 'timed' and monotonic() >= self.due:
-            self.trigger_count += 1
-            self.pending.append(self.trigger_count)
-            self.due += self.period
-
-        if not self.pending:
-            return None
-
-        trigger = self.pending.popleft()
-        frames = {
-            device: {
-                'triggerId': trigger,
-                'exposureUs': exposure,
-                'image': self._image(device, trigger),
-            }
-            for device, exposure in self.exposures.items()
-        }
-
-        return trigger, frames
-
-    def stop(self) -> None:
-        self.mode = None
-        self.pending.clear()
-
-    def finish_groups(self):
-        stopped = monotonic()
-        while self.mode == 'timed' and self.due <= stopped:
-            self.trigger_count += 1
-            self.pending.append(self.trigger_count)
-            self.due += self.period
-
-        self.mode = None
-        while self.pending:
-            yield self.next_group()
-
-    def close(self) -> None:
-        self.stop()
 
 
 class HardwareCaptureRig:
@@ -298,7 +121,8 @@ class HardwareCaptureRig:
         try:
             self._open_sync()
             self.sync_available = self.sync_open
-        except Exception:
+        except Exception as error:
+            LOG.warning('Calibration synchronizer unavailable: %s', error)
             self.sync_available = False
             if self.sync_open:
                 self.synchronizer.close()
@@ -316,7 +140,13 @@ class HardwareCaptureRig:
                 raise ProjectError(msg)
 
     def preview(self, device_id: str) -> Image.Image:
-        camera = next(c for c in self.cameras if c['deviceId'] == device_id)
+        camera = None
+        for item in self.cameras:
+            if item['deviceId'] == device_id:
+                camera = item
+                break
+        if camera is None:
+            raise KeyError(device_id)
         try:
             self._open_cameras([camera])
             value = self.exposures[device_id]

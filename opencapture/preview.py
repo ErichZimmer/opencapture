@@ -126,7 +126,7 @@ def camera_setting_bits(
 
     camera_files = workspace.get('cameraFiles') or {}
     if target is None and len(camera_files) == 1:
-        target = next(iter(camera_files))
+        target = list(camera_files)[0]
     if target is None:
         return None
 

@@ -3,7 +3,9 @@ from threading import Event
 
 from ..adapters.camera import CameraStream
 from ..adapters.registry import AdapterRegistry, selected_camera
+from ..adapters.synchronizer import SynchronizerOpenError
 from ..validation import check_device_exposure
+from .controller import CaptureDevices
 
 
 __all__ = [
@@ -32,17 +34,17 @@ def _apply_idle_camera_settings(
         adapter.check_capture_timing(camera, mode, interframe_us)
 
 
-class HardwareDevices:
+class HardwareDevices(CaptureDevices):
     """
     Physical synchronizer connection and camera adapter session owner.
 
-    Implements the ``CaptureDevices`` protocol for finite physical runs by
-    managing the synchronizer connection and assigned camera adapters.
+    Implements ``CaptureDevices`` for finite physical runs by managing the
+    synchronizer connection and assigned camera adapters.
 
     Parameters
     ----------
     selector : str
-        Synchronizer device selector passed to ``adapter_class.open``.
+        Synchronizer device selector passed to ``adapter_class.connect``.
     transcript : list of dict or None, optional
         Mutable command log populated by the synchronizer adapter.
     adapter_class : type
@@ -74,18 +76,26 @@ class HardwareDevices:
         adapter_class: type,
         registry: AdapterRegistry | None = None,
     ) -> None:
+        super().__init__(transcript)
         self.registry = registry
         self.idle_camera = None
-        self.synchronizer = adapter_class(transcript=transcript)
-        self.transcript = self.synchronizer.transcript
-        self.connection = self.synchronizer.open(selector)
-        self.connection.__enter__()
-        self.camera_adapters = {}
+        self.synchronizer = adapter_class(transcript=self.transcript)
+        try:
+            self.synchronizer.connect(selector)
+        except BaseException as error:
+            try:
+                self.synchronizer.closed_status = self.synchronizer.close()
+            except Exception as cleanup:
+                raise SynchronizerOpenError(
+                    self.synchronizer,
+                    error,
+                    cleanup,
+                ) from cleanup
+            raise
         self.cancel_preparation = None
         self.roles = ()
         self.capture_mode = None
         self.interframe_us = None
-        self.diagnostics = {}
         self.stop_status = None
         self.stopped = False
         self.closed = False
@@ -219,7 +229,7 @@ class HardwareDevices:
             self.roles,
             self.cancel_preparation,
         )
-        self.diagnostics[stream.slot] = getattr(stream, 'diagnostics', {})
+        self.diagnostics[stream.slot] = stream.diagnostics or {}
 
         return stream
 
@@ -232,14 +242,14 @@ class HardwareDevices:
 
     def status(self) -> str:
         """
-        Query and return the current synchronizer firmware state.
+        Query and return the normalized synchronizer state.
 
         Returns
         -------
         str
-            Current synchronizer status string.
+            Normalized synchronizer status (``'IDLE'`` or ``'RUNNING'``).
         """
-        return self.synchronizer.status()
+        return self.synchronizer.get_status()
 
     def start(self) -> None:
         """
@@ -285,12 +295,6 @@ class HardwareDevices:
         if self.closed:
             return self.synchronizer.closed_status
 
-        if self.connection is None:
-            # A failed context exit consumes the generator.
-            self.synchronizer.closed_status = self.synchronizer.close()
-        else:
-            connection, self.connection = self.connection, None
-            connection.__exit__(None, None, None)
-
+        self.synchronizer.closed_status = self.synchronizer.close()
         self.closed = True
         return self.synchronizer.closed_status

@@ -54,10 +54,6 @@
     font-weight: 600;
 }
 
-#capture-folder {
-    font-size: .85rem;
-}
-
 .ws-capture-actions {
     flex-wrap: wrap;
 }

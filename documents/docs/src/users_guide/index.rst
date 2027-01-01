@@ -1,7 +1,7 @@
 User guide
 ==========
 
-This guide covers installing OpenCapture, running a simulated capture,
+This guide covers installing OpenCapture, inspecting a sample project,
 understanding how timing and profiles work, operating cameras and lasers on a
 laboratory bench, and diagnosing common faults.
 
@@ -25,8 +25,8 @@ Table of Contents
      - Install OpenCapture, configure 64-bit GenTL drivers, and start the
        capture host.
    * - :doc:`quickstart`
-     - Run an end-to-end simulated capture with the bundled ``jet-experiment``
-       project.
+     - Explore the workspace, timing visualizer, and YAML validation with the
+       bundled ``jet-experiment`` sample project.
    * - :doc:`concepts`
      - Read the core model: workspace vs. hardware, profiles vs. adapters,
        acquisition modes, end-anchored pulse math, and RAM buffering.

@@ -389,20 +389,16 @@ def _light_offsets(spacing, durations, window):
     if offsets is not None:
         return offsets
 
-    whole = math.ceil(earliest)
-    if whole <= latest:
-        return [whole + shift for shift in shifts]
+    rounded = round(float(earliest), 3)
+    if rounded < earliest:
+        rounded = round(rounded + 0.001, 3)
 
-    # No whole microsecond fits. The last offset has the coarsest float
-    # resolution; stepping it finds a 15-digit decimal that round-trips.
-    span = shifts[-1]
-    last = float(earliest + span)
-    while (start := _exact_number(last) - span) <= latest:
-        if start >= earliest:
-            offsets = _recorded_offsets(start, shifts)
-            if offsets is not None:
-                return offsets
-        last = math.nextafter(last, math.inf)
+    if rounded <= latest:
+        result = []
+        for shift in shifts:
+            value = round(rounded + float(shift), 3)
+            result.append(int(value) if value.is_integer() else value)
+        return result
 
     msg = 'The pulse offsets cannot be represented inside the exposure.'
     raise ProjectError(msg)

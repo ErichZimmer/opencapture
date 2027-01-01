@@ -82,7 +82,7 @@ UTF-8 CSV using forward-slash relative paths with one row per committed TIFF:
 ``run.yaml`` (``schema_version: 1``)
    Written in ``Preparing`` state and atomically replaced after drain, TIFF
    flush, and cleanup complete. Records ``run_id``, ``capture_source``
-   (``hardware``, ``simulated``, or ``unspecified``), ``state``, ``outcome``,
+   (``hardware`` or ``unspecified``), ``state``, ``outcome``,
    UTC ``timestamps``, ``completed_samples``, planned ``samples``, per-camera
    expected/received/saved/overtrigger counts, ``synchronizer_apply``
    transcripts, ``camera_diagnostics``, ``terminal_confirmed``,
